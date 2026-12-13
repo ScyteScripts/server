@@ -11,6 +11,11 @@ export type Env = SharedHonoEnv & {
 	 * Never above MAX_UPLOAD_BYTES; unset or invalid, that limit stands.
 	 */
 	MAX_API_UPLOAD_BYTES?: string | number
+	/**
+	 * Largest single Studio source file `POST /upload/unityassets/presign` signs an upload for,
+	 * in bytes (`RECFLARE_MAX_SOURCE_UPLOAD_BYTES`). Default 1 GiB, at most R2's 5 GiB `PUT`.
+	 */
+	MAX_SOURCE_UPLOAD_BYTES?: string | number
 	// Shared Secrets Store binding for the HS256 JWT signing key. Resolve the value
 	// with `await env.JWT_SECRET.get()`; all workers bind the same store so tokens
 	// signed by `auth` verify here.
@@ -29,6 +34,8 @@ export type Env = SharedHonoEnv & {
 	 * unset closes `POST /upload/video` (503).
 	 */
 	R2_ACCOUNT_ID?: string
+	/** The physical bucket `CDN_ASSETS` is bound to, when it isn't `recflare-cdn` (`RECFLARE_R2_CDN_BUCKET`). */
+	R2_CDN_BUCKET?: string
 	/**
 	 * An R2 API token's access key id and secret, scoped to Object Read & Write on the CDN bucket
 	 * — what signs the upload URL. Same account-level Secrets Store as JWT_SECRET; the bindings

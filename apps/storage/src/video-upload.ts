@@ -65,6 +65,8 @@ export interface R2UploadConfig {
 	accountId: string
 	accessKeyId: string
 	secretAccessKey: string
+	/** The physical bucket behind `CDN_ASSETS` (`R2_CDN_BUCKET`), when it isn't `recflare-cdn`. */
+	bucket?: string
 }
 
 /**
@@ -83,7 +85,8 @@ export async function r2UploadConfig(env: Env): Promise<R2UploadConfig | null> {
 		const accessKeyId = (await env.R2_ACCESS_KEY_ID.get()).trim()
 		const secretAccessKey = (await env.R2_SECRET_ACCESS_KEY.get()).trim()
 		if (!accessKeyId || !secretAccessKey) return null
-		return { accountId, accessKeyId, secretAccessKey }
+		const bucket = env.R2_CDN_BUCKET?.trim() || undefined
+		return { accountId, accessKeyId, secretAccessKey, bucket }
 	} catch {
 		return null
 	}
@@ -94,7 +97,7 @@ export function presignVideoUpload(config: R2UploadConfig, plan: VideoUploadPlan
 	return presignUrl({
 		method: 'PUT',
 		host: `${config.accountId}.r2.cloudflarestorage.com`,
-		path: `/${CDN_BUCKET}/${plan.key}`,
+		path: `/${config.bucket ?? CDN_BUCKET}/${plan.key}`,
 		region: 'auto',
 		accessKeyId: config.accessKeyId,
 		secretAccessKey: config.secretAccessKey,
