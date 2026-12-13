@@ -658,7 +658,9 @@ interface ObjectScript {
 /**
  * Object scripts of a room's subrooms, by subroom id, read from each CURRENT save's
  * `RecFlareScripts` key (server-only; parsed saves drop it). Null when the room does not
- * exist or the caller may not see it. Subrooms without scripts are left out.
+ * exist. Subrooms without scripts are left out. Readable without auth for any
+ * accessibility, like the room's bundles on the CDN: the native client patch fetches them
+ * while the room loads and carries no account token. Scripts ship to every player anyway.
  */
 async function roomScripts(
 	c: Context<App>,
@@ -666,7 +668,7 @@ async function roomScripts(
 	subRoomId?: number
 ): Promise<{ room: Room; scripts: Map<number, ObjectScript[]> } | null> {
 	const room = await getRoomById(c.env.DB, roomId)
-	if (!room || !(await canSeeRoom(c, room))) return null
+	if (!room) return null
 	const scripts = new Map<number, ObjectScript[]>()
 	if ((room as Record<string, unknown>).RecFlareScriptsDisabled === true) return { room, scripts }
 	const { results } = await c.env.DB.prepare(

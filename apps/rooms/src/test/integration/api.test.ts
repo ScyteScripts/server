@@ -7719,12 +7719,11 @@ describe('studio room bundles', () => {
 			scripts: [],
 		})
 
-		// An unpublished room follows GET /rooms/:id: hidden from strangers, served to its creator.
+		// Unpublished rooms serve scripts without auth too, like their CDN bundles.
 		await env.DB.prepare(
 			"UPDATE room SET data=json_set(json_remove(data,'$.RecFlareScriptsDisabled'),'$.Accessibility',0) WHERE room_id=9901"
 		).run()
-		expect((await get('/rooms/9901/scripts')).status).toBe(404)
-		expect((await get('/rooms/9901/subrooms/99011/scripts')).status).toBe(404)
+		expect(await (await get('/rooms/9901/subrooms/99011/scripts')).json()).toEqual({ version: 1, scripts })
 		expect(
 			await (await get('/rooms/9901/subrooms/99011/scripts', await bearer('1'))).json()
 		).toEqual({ version: 1, scripts })
