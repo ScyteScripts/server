@@ -1,5 +1,6 @@
 import { Hono } from 'hono'
 import { describeRoute, openAPIRouteHandler } from 'hono-openapi'
+import { parseBody } from 'hono/utils/body'
 import { useWorkersLogger } from 'workers-tagged-logger'
 
 import {
@@ -22,6 +23,7 @@ import {
 	deleteExpiredRoomInvites,
 	deleteRoom,
 	deleteRoomLeaderboard,
+	deleteScriptData,
 	deleteSubRoom,
 	DORM_ROOM_SETTING_KEY,
 	findSubRoom,
@@ -65,6 +67,7 @@ import {
 	isPickableDorm,
 	isPlayerBannedFromRoom,
 	isRoomOwner,
+	listScriptData,
 	MAKER_PEN_ACCOUNT_IDS,
 	mergePlayerSettings,
 	MessageType,
@@ -72,15 +75,21 @@ import {
 	movePlayerToDorm,
 	moveSubRoom,
 	publishSubRoomSave,
+	putScriptData,
 	removeCheer,
 	removeFavorite,
 	removeRoomRole,
 	requestSubRoomSaveModeration,
 	Role,
+	ROOM_SCOPE,
 	roomNameRejection,
 	roomProgression,
 	roomRoles,
 	saveSubRoomData,
+	SCRIPT_DATA_KEY,
+	SCRIPT_DATA_MAX_PLAYER_KEYS,
+	SCRIPT_DATA_MAX_ROOM_KEYS,
+	SCRIPT_DATA_MAX_VALUE_BYTES,
 	searchRooms,
 	searchRoomsByName,
 	setPlayerData,
@@ -705,6 +714,88 @@ async function roomScripts(
 		}
 	}
 	return { room, scripts }
+}
+
+/**
+ * Read a request body of at most `maxBytes`. Null when it is larger, by its declared
+ * `Content-Length` or by what actually arrives, so an oversized upload is refused without
+ * being buffered whole.
+ */
+async function readBodyCapped(request: Request, maxBytes: number): Promise<Uint8Array | null> {
+	if (Number(request.headers.get('Content-Length')) > maxBytes) return null
+	if (!request.body) return new Uint8Array(0)
+	const reader = request.body.getReader()
+	const chunks: Uint8Array[] = []
+	let size = 0
+	for (;;) {
+		const { done, value } = await reader.read()
+		if (done) break
+		size += value.byteLength
+		if (size > maxBytes) {
+			await reader.cancel()
+			return null
+		}
+		chunks.push(value)
+	}
+	const body = new Uint8Array(size)
+	let at = 0
+	for (const chunk of chunks) {
+		body.set(chunk, at)
+		at += chunk.byteLength
+	}
+	return body
+}
+
+/** Largest `data` blob `PUT /rooms/:id/playerdata/me` stores. Real ones are a few KiB. */
+const PLAYERDATA_MAX_BYTES = 1024 * 1024
+
+/** Its request body may be larger: a urlencoded form spends up to three bytes per character. */
+const PLAYERDATA_MAX_BODY_BYTES = PLAYERDATA_MAX_BYTES * 3 + 64 * 1024
+
+/** The JSON error body of the script-data routes: a stable `error` code and a sentence. */
+function scriptDataError(
+	c: Context<App>,
+	status: 400 | 403 | 404 | 409 | 413,
+	error: string,
+	message: string,
+	extra: Record<string, unknown> = {}
+) {
+	return c.json({ error, message, ...extra }, status)
+}
+
+/**
+ * Who a script-data request acts for, or the response that refuses it.
+ *
+ * Every route needs a valid account token (401) and a room the caller can see (404, the
+ * same rule as `GET /rooms/:id`). The `me` scope is the caller's own data. The `room` scope
+ * is shared: anyone who sees the room reads it, and only the room's managers
+ * (`canManageRoom`) and staff write it (403). A room with `RecFlareScriptsDisabled: true`
+ * refuses every write (403); `disabled` tells a read to answer empty.
+ */
+async function scriptDataTarget(
+	c: Context<App>,
+	write: boolean
+): Promise<Response | { roomId: number; owner: number; disabled: boolean }> {
+	const accountId = await authedAccountId(c)
+	if (accountId === null) return unauthorized(c)
+	const roomId = Number.parseInt(c.req.param('roomId') ?? '', 10)
+	const room = await getRoomById(c.env.DB, roomId)
+	if (!room || !(await canSeeRoom(c, room)))
+		return scriptDataError(c, 404, 'not_found', 'No such room.')
+	const disabled = (room as Record<string, unknown>).RecFlareScriptsDisabled === true
+	const shared = c.req.param('scope') === 'room'
+	if (write) {
+		if (disabled)
+			return scriptDataError(c, 403, 'scripts_disabled', 'Scripts are switched off for this room.')
+		if (shared && !canManageRoom(room, accountId) && !(await isStaff(c)))
+			return scriptDataError(
+				c,
+				403,
+				'forbidden',
+				'Only the room’s creator, co-owners and staff may write room data.'
+			)
+	}
+	return { roomId, owner: shared ? ROOM_SCOPE : accountId, disabled }
 }
 
 /**
@@ -5602,7 +5693,8 @@ const app = new Hono<App>()
 				'decodes nor validates it — as the calling player’s data for this room, in the',
 				'`playerdata` table. One row per (room, player): a re-save overwrites the blob in',
 				'place, so only the latest is kept. Any caller may save to any room; nothing here is',
-				'owner-gated, since the data is the caller’s own. An unknown room is a 404.',
+				'owner-gated, since the data is the caller’s own. An unknown room is a 404. A blob',
+				'over 1 MiB is refused with a 413 and nothing is stored.',
 				'',
 				'Answers the same bare `{ Data }` the GET serves, carrying what was stored. That',
 				'shape is an ASSUMPTION — what the client does with this response has not been',
@@ -5615,6 +5707,7 @@ const app = new Hono<App>()
 				200: json(PlayerDataDto, 'The stored blob'),
 				401: UNAUTHORIZED_RESPONSE,
 				404: { description: 'No such room (empty body)' },
+				413: { description: 'The blob is over 1 MiB; nothing is stored' },
 			},
 		}),
 		async (c) => {
@@ -5624,8 +5717,16 @@ const app = new Hono<App>()
 			const roomId = Number.parseInt(c.req.param('roomId'), 10)
 			if (!(await getRoomById(c.env.DB, roomId))) return c.body(null, 404)
 
-			const body = (await c.req.parseBody().catch(() => ({}))) as Record<string, unknown>
+			// Capped: the blob is stored verbatim, and an unbounded one is a free 100 MB row.
+			const tooLarge = () =>
+				c.json({ error: 'too_large', message: 'Player data is limited to 1 MiB.' }, 413)
+			const raw = await readBodyCapped(c.req.raw, PLAYERDATA_MAX_BODY_BYTES)
+			if (!raw) return tooLarge()
+			const body = (await parseBody(
+				new Request(c.req.url, { method: 'PUT', headers: c.req.raw.headers, body: raw })
+			).catch(() => ({}))) as Record<string, unknown>
 			const data = typeof body.data === 'string' ? body.data : ''
+			if (new TextEncoder().encode(data).byteLength > PLAYERDATA_MAX_BYTES) return tooLarge()
 			return c.json({ Data: await setPlayerData(c.env.DB, roomId, accountId, data) })
 		}
 	)
@@ -5905,6 +6006,164 @@ const app = new Hono<App>()
 			if (!found || !findSubRoom(found.room, subRoomId)) return c.notFound()
 			c.header('Cache-Control', 'no-cache')
 			return c.json({ version: 1, scripts: found.scripts.get(subRoomId) ?? [] })
+		}
+	)
+
+	// Data a room's object scripts save and load (`rf.storage` in the client patch), in two
+	// scopes: `me` is the caller's own, `room` is shared by everyone in the room. All of it
+	// needs an account token; see `scriptDataTarget` for who may read and write what.
+	.get(
+		'/rooms/:roomId{[0-9]+}/scriptdata/:scope{me|room}',
+		describeRoute({
+			tags: ['Rooms'],
+			summary: 'Script data of a room: the caller’s own, or the room’s shared values',
+			description: [
+				'`{ values: { key: value }, versions: { key: n } }` for scope `me` (the calling',
+				'player’s values in this room) or `room` (the values every player in the room',
+				'shares). `versions` is what `If-Match` on the PUT compares. Both are empty when',
+				'nothing is stored, or when the room sets `RecFlareScriptsDisabled: true`.',
+				'A room the caller cannot see is a 404, as on `GET /rooms/:id`.',
+			].join(' '),
+			security: AUTHED,
+			parameters: [roomIdParam],
+			responses: {
+				200: { description: 'The stored values and their versions' },
+				401: UNAUTHORIZED_RESPONSE,
+				404: { description: 'No such room, or not one the caller can see' },
+			},
+		}),
+		async (c) => {
+			const target = await scriptDataTarget(c, false)
+			if (target instanceof Response) return target
+			c.header('Cache-Control', 'no-store')
+			if (target.disabled) return c.json({ values: {}, versions: {} })
+			return c.json(await listScriptData(c.env.DB, target.roomId, target.owner))
+		}
+	)
+	.put(
+		'/rooms/:roomId{[0-9]+}/scriptdata/:scope{me|room}/:key',
+		describeRoute({
+			tags: ['Rooms'],
+			summary: 'Store one script data value',
+			description: [
+				'The JSON request body is the value. Keys are 1-64 characters of `A-Z a-z 0-9 _ . -`;',
+				'a value is at most 16 KiB of JSON; a player holds at most 100 keys per room and a',
+				'room at most 256 shared keys. Scope `me` writes the caller’s own value. Scope `room`',
+				'is writable by the room’s creator, co-owners and staff only.',
+				'',
+				'Answers `{ version }`, which starts at 1 and goes up by one per write. An optional',
+				'`If-Match: <version>` makes the write conditional (`0` means the key must not exist',
+				'yet); on a mismatch nothing is stored and the 409 carries the current `version` and',
+				'`value`. Every error is `{ error, message }` with a stable `error` code.',
+			].join('\n'),
+			security: AUTHED,
+			parameters: [roomIdParam],
+			responses: {
+				200: { description: 'Stored; `{ version }`' },
+				400: {
+					description: '`invalid_key`, `invalid_json`, `invalid_if_match` or `too_many_keys`',
+				},
+				401: UNAUTHORIZED_RESPONSE,
+				403: { description: '`forbidden` (room scope, not a manager) or `scripts_disabled`' },
+				404: { description: 'No such room, or not one the caller can see' },
+				409: { description: '`version_mismatch`, with the current `version` and `value`' },
+				413: { description: '`value_too_large`' },
+			},
+		}),
+		async (c) => {
+			const target = await scriptDataTarget(c, true)
+			if (target instanceof Response) return target
+			const key = c.req.param('key')
+			if (!SCRIPT_DATA_KEY.test(key))
+				return scriptDataError(
+					c,
+					400,
+					'invalid_key',
+					'A key is 1-64 characters of A-Z a-z 0-9 _ . -'
+				)
+
+			let ifMatch: number | null = null
+			const header = c.req.header('If-Match')
+			if (header !== undefined) {
+				const match = /^"?([0-9]{1,15})"?$/.exec(header.trim())
+				if (!match)
+					return scriptDataError(c, 400, 'invalid_if_match', 'If-Match takes a version number.')
+				ifMatch = Number(match[1])
+			}
+
+			const tooLarge = () =>
+				scriptDataError(c, 413, 'value_too_large', 'A value is limited to 16 KiB of JSON.')
+			const raw = await readBodyCapped(c.req.raw, SCRIPT_DATA_MAX_VALUE_BYTES)
+			if (!raw) return tooLarge()
+			let value: string | undefined
+			try {
+				value = JSON.stringify(JSON.parse(new TextDecoder().decode(raw)))
+			} catch {
+				// Falls through to the refusal below.
+			}
+			if (value === undefined)
+				return scriptDataError(c, 400, 'invalid_json', 'The request body must be one JSON value.')
+			if (new TextEncoder().encode(value).byteLength > SCRIPT_DATA_MAX_VALUE_BYTES)
+				return tooLarge()
+
+			const result = await putScriptData(
+				c.env.DB,
+				target.roomId,
+				target.owner,
+				key,
+				value,
+				ifMatch,
+				target.owner === ROOM_SCOPE ? SCRIPT_DATA_MAX_ROOM_KEYS : SCRIPT_DATA_MAX_PLAYER_KEYS
+			)
+			if (result.ok) return c.json({ version: result.version })
+			if (result.reason === 'conflict')
+				return scriptDataError(c, 409, 'version_mismatch', 'The key is not at that version.', {
+					version: result.version,
+					value: result.value,
+				})
+			return scriptDataError(
+				c,
+				400,
+				'too_many_keys',
+				target.owner === ROOM_SCOPE
+					? `A room holds at most ${SCRIPT_DATA_MAX_ROOM_KEYS} shared keys.`
+					: `A player holds at most ${SCRIPT_DATA_MAX_PLAYER_KEYS} keys per room.`
+			)
+		}
+	)
+	.delete(
+		'/rooms/:roomId{[0-9]+}/scriptdata/:scope{me|room}/:key',
+		describeRoute({
+			tags: ['Rooms'],
+			summary: 'Remove one script data value',
+			description: [
+				'Removes the key from scope `me` (the caller’s own) or `room` (managers and staff',
+				'only). Answers `{ deleted }`: false when there was no such key.',
+			].join(' '),
+			security: AUTHED,
+			parameters: [roomIdParam],
+			responses: {
+				200: { description: '`{ deleted }`' },
+				400: { description: '`invalid_key`' },
+				401: UNAUTHORIZED_RESPONSE,
+				403: { description: '`forbidden` (room scope, not a manager) or `scripts_disabled`' },
+				404: { description: 'No such room, or not one the caller can see' },
+			},
+		}),
+		async (c) => {
+			const target = await scriptDataTarget(c, true)
+			if (target instanceof Response) return target
+			const key = c.req.param('key')
+			if (!SCRIPT_DATA_KEY.test(key))
+				return scriptDataError(
+					c,
+					400,
+					'invalid_key',
+					'A key is 1-64 characters of A-Z a-z 0-9 _ . -'
+				)
+			return c.json({
+				deleted: await deleteScriptData(c.env.DB, target.roomId, target.owner, key),
+			})
 		}
 	)
 

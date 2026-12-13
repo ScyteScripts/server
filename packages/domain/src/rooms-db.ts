@@ -25,6 +25,7 @@ import { readPlayerSettings } from './player-settings-kv'
 import { countPlayersByRoom } from './presence-db'
 import { activeBoostsSql, ROOM_BOOST_SCHEMA_DDL } from './room-boosts-db'
 import { resyncInstanceCapacity } from './room-instance-db'
+import { SCRIPT_DATA_SCHEMA_DDL } from './script-data-db'
 import { isStudioBundleFilename } from './studio-unity-assets'
 import { bakedUnityAssets, listUnityAssetBuildsCached } from './unity-assets-db'
 
@@ -243,6 +244,8 @@ export const ROOM_SCHEMA_DDL: string[] = [
 	// Room boosts (room-boosts-db.ts): every room read joins in the active count, so the table
 	// belongs with the room schema wherever that is built.
 	...ROOM_BOOST_SCHEMA_DDL,
+	// What a room's object scripts saved (script-data-db.ts): deleting a room clears it.
+	...SCRIPT_DATA_SCHEMA_DDL,
 ]
 
 /**
@@ -1293,6 +1296,9 @@ export async function markRoomAsRecRoomStudio(
  * Point one existing subroom save at a baked Unity asset, in place. Local Studio
  * builds attach to the save the room is already published from; they do not append
  * a new save row. Returns false when that save id is not this subroom's.
+ *
+ * A local build exports no object scripts, so the save's `RecFlareScripts` key is removed:
+ * scripts of an earlier cloud build belong to the asset this one replaces.
  */
 export async function setSubRoomSaveUnityAssetId(
 	db: D1Database,
@@ -1302,7 +1308,7 @@ export async function setSubRoomSaveUnityAssetId(
 ): Promise<boolean> {
 	const result = await db
 		.prepare(
-			`UPDATE subroom_save SET data = json_set(data, '$.UnityAssetId', ?3)
+			`UPDATE subroom_save SET data = json_remove(json_set(data, '$.UnityAssetId', ?3), '$.RecFlareScripts')
 			 WHERE sub_room_data_save_id = ?1 AND sub_room_id = ?2`
 		)
 		.bind(saveId, subRoomId, unityAssetId)
@@ -3517,6 +3523,11 @@ export async function insertSubRoom(
 	// make the copy's content follow the source's future saves.
 	if (sub.CurrentSave && typeof sub.CurrentSave === 'object') {
 		const copy = await insertSubRoomSave(db, subRoomId, sub.CurrentSave as SubRoomDataSave)
+		// The source's object scripts are server-only, so the materialized save above does
+		// not carry them: copy the key row to row, or a cloned room loses its scripts.
+		const sourceSaveId = (sub.CurrentSave as SubRoomDataSave).SubRoomDataSaveId
+		if (typeof sourceSaveId === 'number')
+			await carrySubRoomSaveScripts(db, sourceSaveId, Number(copy.SubRoomDataSaveId))
 		await setCurrentSave(db, subRoomId, Number(copy.SubRoomDataSaveId))
 		created.CurrentSave = copy
 	}
@@ -3618,6 +3629,8 @@ export async function deleteRoom(db: D1Database, roomId: number): Promise<void> 
 		db.prepare('DELETE FROM subroom WHERE room_id = ?1').bind(roomId),
 		// Each player's saved data for the room: keyed by room, meaningless without it.
 		db.prepare('DELETE FROM playerdata WHERE room_id = ?1').bind(roomId),
+		// And what its object scripts saved (script-data-db.ts), both scopes.
+		db.prepare('DELETE FROM script_data WHERE room_id = ?1').bind(roomId),
 	])
 }
 
