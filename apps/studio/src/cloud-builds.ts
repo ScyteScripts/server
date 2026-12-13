@@ -12,6 +12,7 @@ import {
 	getRoomById,
 	getSubRoom,
 	getSubRoomSaveById,
+	hasStudioScriptingAccess,
 	publicStudioBundleFilename,
 	publishAvatarSave,
 	studioBundleR2Key,
@@ -84,6 +85,9 @@ interface Lease {
 	lease_until: string
 }
 const ok = (value: unknown) => ({ success: true, error: null, value })
+/** The build error a creator without custom scripting access sees. */
+export const SCRIPTS_ACCESS_ERROR =
+	'This room contains custom scripts, but your account does not have custom scripting access. Ask staff for access, or remove the scripts and upload again.'
 const fail = (error: string) => ({ success: false, error, value: null })
 const ID = /^[1-9]\d*$/
 const guid = () => crypto.randomUUID()
@@ -634,6 +638,24 @@ const app = new Hono<App>()
 				: await (form[scriptsEntry.field] as File).arrayBuffer()
 			scripts = bytes ? parseScriptsDocument(bytes) : null
 			if (!scripts) return c.json(fail('Artifact is not a valid scripts document.'), 400)
+			// Custom scripts are a per-account Studio permission (the `scripting` access bit,
+			// managed on the admin page). A build that carries scripts from an account without
+			// it is refused whole: nothing is published and the creator sees why.
+			if (!(await hasStudioScriptingAccess(c.env.DB, job.accountId))) {
+				await c.env.DB.batch([
+					c.env.DB.prepare(
+						"UPDATE studio_cloud_build_job SET status='failed',lease_token=NULL WHERE cloud_build_id=? AND lease_token=? AND status='building'"
+					).bind(id, lease.lease_token),
+					c.env.DB.prepare(
+						"UPDATE studio_cloud_build SET completed_at=?,error=? WHERE cloud_build_id=? AND completed_at=''"
+					).bind(new Date().toISOString(), SCRIPTS_ACCESS_ERROR, id),
+				])
+				if (staged)
+					await c.env.CDN_ASSETS.delete(
+						artifactLocation(job, lease.lease_token, scriptsEntry).key
+					).catch(() => undefined)
+				return c.json(fail(SCRIPTS_ACCESS_ERROR), 403)
+			}
 		}
 		for (const entry of staged ? [] : entries) {
 			if (entry.kind === SCRIPTS_KIND) continue

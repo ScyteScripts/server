@@ -64,7 +64,6 @@ import {
 	bansInForceHandler,
 	clearDormHandler,
 	clearIpsHandler,
-	markImagesInvisibleHandler,
 	clearPasswordHandler,
 	deleteReportHandler,
 	featuredRoomsHandler,
@@ -81,6 +80,7 @@ import {
 	listAccountFlagsHandler,
 	listCuratedRowsHandler,
 	listStaffRolesHandler,
+	markImagesInvisibleHandler,
 	playerHistoryHandler,
 	requirePermission,
 	requireStaff,
@@ -99,6 +99,7 @@ import {
 	listStudioAccessHandler,
 	revokeStudioAccessHandler,
 	studioAccessStatusHandler,
+	studioScriptingAccessHandler,
 } from './studio-access'
 import { passwordSignupOpen, turnstileKeys, verifyTurnstile } from './turnstile'
 import {
@@ -937,6 +938,7 @@ const app = new Hono<App>()
 	})
 
 	.get('/api/studio-access', studioAccessStatusHandler)
+	.get('/api/studio-access/scripting/:id', studioScriptingAccessHandler)
 
 	// ---- Staff moderation panel ---------------------------------------------
 	// The endpoints behind `/moderation` in the SPA. They live here rather than on `api`

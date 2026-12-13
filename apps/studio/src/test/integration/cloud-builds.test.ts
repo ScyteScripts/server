@@ -3,6 +3,7 @@ import { adminSecretsStore, env, SELF } from 'cloudflare:test'
 import { beforeAll, beforeEach, expect, it } from 'vitest'
 
 import {
+	AVATAR_STUDIO_SCHEMA,
 	ROOM_SCHEMA_DDL,
 	STUDIO_CLOUD_BUILD_SCHEMA_DDL,
 	studioBundleR2Key,
@@ -12,7 +13,7 @@ import {
 
 import { SCHEMA_DDL as CUSTOM_AVATAR_ITEM_SCHEMA_DDL } from '../../../../api/src/custom-avatar-items-db'
 import { UPLOAD_SCHEMA } from '../../artifact-multipart'
-import cloudBuilds, { CLOUD_JOB_SCHEMA } from '../../cloud-builds'
+import cloudBuilds, { CLOUD_JOB_SCHEMA, SCRIPTS_ACCESS_ERROR } from '../../cloud-builds'
 
 import type { Env } from '../../context'
 
@@ -65,8 +66,13 @@ beforeAll(async () => {
 		...CUSTOM_AVATAR_ITEM_SCHEMA_DDL,
 		CLOUD_JOB_SCHEMA,
 		UPLOAD_SCHEMA,
+		...AVATAR_STUDIO_SCHEMA,
 	])
 		await env.DB.prepare(sql).run()
+	// Account 42 has custom scripting access (bit 16), so its builds may carry scripts.
+	await env.DB.prepare(
+		"INSERT OR REPLACE INTO avatar_studio_access VALUES (42, 16, 'test', 'test')"
+	).run()
 	await env.DB.prepare('INSERT INTO room (data) VALUES (?)')
 		.bind(
 			JSON.stringify({
@@ -959,6 +965,42 @@ it('publishes a staged scripts document next to server-data.json and links it on
 	const next = await claim()
 	expect((await finish(next, artifacts(next))).status).toBe(200)
 	expect(await saveScriptsKey()).toBeNull()
+})
+
+it('refuses a build with scripts from an account without custom scripting access', async () => {
+	await env.DB.prepare('UPDATE avatar_studio_access SET flags=15 WHERE account_id=42').run()
+	try {
+		await create()
+		const lease = await claim()
+		expect((await uploadArtifact(lease)).status).toBe(200)
+		expect((await uploadScripts(lease)).status).toBe(200)
+		const refused = await finishStagedWith(lease, [mainEntry(lease), scriptsEntry(lease)])
+		expect(refused.status).toBe(403)
+		expect(await refused.json()).toMatchObject({ success: false, error: SCRIPTS_ACCESS_ERROR })
+		// The build is failed with the reason; nothing was published or linked.
+		expect(
+			await env.DB.prepare(
+				'SELECT b.error AS error, j.status AS status FROM studio_cloud_build b JOIN studio_cloud_build_job j ON j.cloud_build_id=b.cloud_build_id WHERE b.cloud_build_id=?'
+			)
+				.bind(lease.job.buildId)
+				.first()
+		).toEqual({ error: SCRIPTS_ACCESS_ERROR, status: 'failed' })
+		expect(await saveScriptsKey()).toBeNull()
+		expect(
+			await env.CDN_ASSETS.head(`roomunityasset/studio-builds/${lease.job.buildId}/scripts.json`)
+		).toBeNull()
+		expect(
+			await env.CDN_ASSETS.head(
+				`roomunityasset/studio-builds/${lease.job.buildId}/scripts.${lease.leaseToken}.json`
+			)
+		).toBeNull()
+		// The same account still publishes a build that has no scripts.
+		await create()
+		const plain = await claim()
+		expect((await finish(plain, artifacts(plain))).status).toBe(200)
+	} finally {
+		await env.DB.prepare('UPDATE avatar_studio_access SET flags=16 WHERE account_id=42').run()
+	}
 })
 
 it('refuses a finish that names scripts never uploaded, duplicates, or avatar-only kinds', async () => {

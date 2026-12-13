@@ -24,6 +24,7 @@ const accessLabels = {
 	'avatar-costumes': 'Avatar Studio costumes',
 	'avatar-badges': 'Avatar Studio badges',
 	'avatar-consumables': 'Avatar Studio consumables',
+	scripting: 'Custom scripting',
 	screenshare: 'Screen sharing',
 }
 
@@ -185,7 +186,9 @@ function AccessPage({
 					<p className="muted">
 						{kind === 'screenshare'
 							? 'Only users on this list can share their screen.'
-							: 'Add a username to grant access, or remove a player to revoke it.'}
+							: kind === 'scripting'
+								? 'Only users on this list can publish Studio builds that contain custom scripts. A build with scripts from anyone else is refused.'
+								: 'Add a username to grant access, or remove a player to revoke it.'}
 					</p>
 					<form
 						onSubmit={(e) => {

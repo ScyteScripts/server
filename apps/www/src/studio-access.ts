@@ -4,6 +4,7 @@ import {
 	avatarStudioFlags,
 	getAccount,
 	getAccountByUsername,
+	hasStudioScriptingAccess,
 	listStudioAccounts,
 	setRole,
 	writeAuditLog,
@@ -29,6 +30,12 @@ import type { App } from './context'
  * role in the `STUDIO_ROLLOUT` var grants the same access without the row
  * (`hasStudioAccess`); the status below reports it, the staff list does not — that list
  * is the accounts staff added by hand.
+ *
+ * The `scripting` kind (a bit of `avatar_studio_access`, like the avatar kinds) lets an
+ * account publish room builds that contain RecFlare object scripts; the studio worker
+ * refuses such a build from anyone else. {@link studioScriptingAccessHandler} answers the
+ * yes/no for one account without a session, so the editor package can hide the SDK's
+ * "component will be ignored" warnings for people who have it.
  */
 
 /** Whether the signed-in player can upload — own role or rollout role. 401 with no session. */
@@ -45,6 +52,19 @@ export async function studioAccessStatusHandler(c: Context<App>) {
 		avatar: (flags & 7) !== 0,
 		screenshare: await accountHasRole(c.env.DB, accountId, 'screenshare'),
 	})
+}
+
+/**
+ * Whether one account has custom scripting access. Public, like auth's `/role/screenshare/:id`:
+ * the answer is a single boolean about a feature flag, and the Studio editor package asks it
+ * with only the signed-in account's id. An id that names no account answers `granted: false`.
+ */
+export async function studioScriptingAccessHandler(c: Context<App>) {
+	const raw = c.req.param('id') ?? ''
+	if (!/^[1-9]\d{0,14}$/.test(raw)) return c.json({ error: 'A numeric player id is required' }, 400)
+	const accountId = Number(raw)
+	c.header('Cache-Control', 'no-store')
+	return c.json({ accountId, granted: await hasStudioScriptingAccess(c.env.DB, accountId) })
 }
 
 type AccessKind = 'studio' | 'avatar' | 'screenshare' | keyof typeof AVATAR_STUDIO_ACCESS

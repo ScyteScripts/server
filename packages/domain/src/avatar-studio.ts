@@ -28,13 +28,28 @@ export interface AvatarStudioSave {
 	update_current: number
 	created_at: string
 }
-/** Independent authoring permissions reported by Studio's access override. */
+/**
+ * Independent authoring permissions reported by Studio's access override: bits of
+ * `avatar_studio_access.flags`. `scripting` is not an avatar permission; it shares the table
+ * because that is where per-account Studio feature bits live. It lets an account publish
+ * room builds that contain RecFlare object scripts ({@link STUDIO_SCRIPTING_ACCESS}).
+ */
 export const AVATAR_STUDIO_ACCESS = {
 	'avatar-items': 1,
 	'avatar-costumes': 2,
 	'avatar-badges': 4,
 	'avatar-consumables': 8,
+	scripting: 16,
 } as const
+/** The `scripting` bit: may publish builds with custom scripts. */
+export const STUDIO_SCRIPTING_ACCESS = AVATAR_STUDIO_ACCESS.scripting
+/** Whether the account may publish room builds that contain RecFlare object scripts. */
+export async function hasStudioScriptingAccess(
+	db: D1Database,
+	accountId: number
+): Promise<boolean> {
+	return ((await avatarStudioFlags(db, accountId)) & STUDIO_SCRIPTING_ACCESS) !== 0
+}
 
 export async function avatarStudioFlags(db: D1Database, accountId: number): Promise<number> {
 	const row = await db

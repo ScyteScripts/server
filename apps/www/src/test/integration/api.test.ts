@@ -4391,6 +4391,44 @@ it('grants and revokes each Avatar Studio feature without changing other permiss
 	).toBe('original')
 })
 
+it('grants custom scripting access and answers the public lookup', async () => {
+	const url = '/api/staff/studio-access'
+	await updateAccount(env.DB, 8631, { username: 'ScriptFan' })
+	const lookup = async (id: number | string) => {
+		const res = await SELF.fetch(`https://example.com/api/studio-access/scripting/${id}`)
+		return { status: res.status, body: (await res.json()) as Record<string, unknown> }
+	}
+	// No session needed; an account without the bit, or no account at all, is a plain "no".
+	expect(await lookup(8631)).toEqual({ status: 200, body: { accountId: 8631, granted: false } })
+	expect(await lookup(99999999)).toEqual({
+		status: 200,
+		body: { accountId: 99999999, granted: false },
+	})
+	expect((await lookup('abc')).status).toBe(400)
+	expect((await lookup('0')).status).toBe(400)
+
+	expect((await devPost(url, 8110, { username: '@ScriptFan', kind: 'scripting' })).status).toBe(200)
+	expect(await avatarStudioFlags(env.DB, 8631)).toBe(16)
+	expect(await lookup(8631)).toEqual({ status: 200, body: { accountId: 8631, granted: true } })
+	const list = await devGet(`${url}?kind=scripting`, 8110)
+	expect(await list.json()).toMatchObject({
+		accounts: [expect.objectContaining({ accountId: 8631, enabled: true })],
+	})
+	// It is not an avatar permission: the "any avatar access" list does not include it.
+	const avatarList = (await (await devGet(`${url}?kind=avatar`, 8110)).json()) as {
+		accounts: Array<{ accountId: number }>
+	}
+	expect(avatarList.accounts.some((a) => a.accountId === 8631)).toBe(false)
+	const status = await SELF.fetch('https://example.com/api/studio-access', {
+		headers: { authorization: `Bearer ${await tokenFor(8631)}` },
+	})
+	expect(await status.json()).toMatchObject({ scripting: true, avatar: false })
+
+	expect((await devDelete(`${url}/8631?kind=scripting`, 8110)).status).toBe(200)
+	expect(await avatarStudioFlags(env.DB, 8631)).toBe(0)
+	expect((await lookup(8631)).body.granted).toBe(false)
+})
+
 // The hand-curated discovery rows are the Coach's lists of rooms that `lists` serves for
 // `/algorithmiclists/:slug` (`supporterpicks`, `staffpicks`, `inkshowcase`). Staff replace one whole, in order.
 it('lets staff set a curated row, in order', async () => {
