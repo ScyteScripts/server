@@ -6,6 +6,7 @@ import {
 	AVATAR_STUDIO_SCHEMA,
 	ROOM_SCHEMA_DDL,
 	STUDIO_CLOUD_BUILD_SCHEMA_DDL,
+	STUDIO_OBJECT_SCRIPT_SCHEMA_DDL,
 	studioBundleR2Key,
 	SUBROOM_SCHEMA_DDL,
 	UNITY_ASSET_SCHEMA_DDL,
@@ -67,6 +68,7 @@ beforeAll(async () => {
 		CLOUD_JOB_SCHEMA,
 		UPLOAD_SCHEMA,
 		...AVATAR_STUDIO_SCHEMA,
+		...STUDIO_OBJECT_SCRIPT_SCHEMA_DDL,
 	])
 		await env.DB.prepare(sql).run()
 	// Account 42 has custom scripting access (bit 16), so its builds may carry scripts.
@@ -1085,4 +1087,122 @@ it('verifies a multipart scripts upload as JSON instead of UnityFS', async () =>
 	expect(await saveScriptsKey()).toBe(
 		`roomunityasset/studio-builds/${lease.job.buildId}/scripts.json`
 	)
+})
+
+async function finishWithExports(lease: Awaited<ReturnType<typeof claim>>) {
+	const exported = lease.job.exports.map((item, i) => ({
+		field: `export${i}`,
+		unityAssetId: item.u,
+		target: 0,
+		kind: 'main',
+		version: 5,
+	}))
+	for (const entry of exported) expect((await uploadArtifact(lease, entry)).status).toBe(200)
+	return finishStagedWith(lease, [mainEntry(lease), ...exported, scriptsEntry(lease)])
+}
+it('publishes scripts tagged with a prefab export id once per export bundle', async () => {
+	const prefab = '306ff612-edbe-6874-4b98-a1d665be483d'
+	const other = 'dc0b74ea-c8f0-f394-e8d4-c196555a2cd6'
+	await env.CDN_ASSETS.put(
+		'roomunityasset/manifest',
+		JSON.stringify({
+			Version: 3,
+			MainSceneProjectRelativePath: 'Assets/Test.unity',
+			ExportPartitionVersion: 3,
+			Files: [{ n: 'a'.repeat(40), p: 'Assets/Test.unity' }],
+			Exports: [
+				{ e: prefab, d: [] },
+				{ e: other, d: [] },
+				{ e: 'RISf5e5Ertzj2Bg0cXCso7mDZoJV9vjItkCFEXb/UD4=', d: [] },
+			],
+		})
+	)
+	await env.DB.prepare('DELETE FROM studio_object_script').run()
+	await create()
+	const lease = await claim()
+	const u = lease.job.exports.find((item) => item.e === prefab)!.u
+	const doc = JSON.stringify({
+		version: 1,
+		scripts: [
+			{ path: 'Room/Door', source: 'door()' },
+			{ path: 'Scripting Test/RFTest', source: 'a()', asset: prefab },
+			{ path: 'Scripting Test/Other', source: 'b()', asset: prefab },
+		],
+	})
+	expect((await uploadArtifact(lease)).status).toBe(200)
+	expect((await uploadScripts(lease, doc)).status).toBe(200)
+	expect((await finishWithExports(lease)).status).toBe(200)
+	// The room document keeps every entry, in the old shape (no `asset`).
+	expect(
+		await (
+			await env.CDN_ASSETS.get(`roomunityasset/studio-builds/${lease.job.buildId}/scripts.json`)
+		)?.json()
+	).toEqual({
+		version: 1,
+		scripts: [
+			{ path: 'Room/Door', source: 'door()' },
+			{ path: 'Scripting Test/RFTest', source: 'a()' },
+			{ path: 'Scripting Test/Other', source: 'b()' },
+		],
+	})
+	const key = `roomunityasset/studio-builds/${lease.job.buildId}/objects/${u}.json`
+	expect(await (await env.CDN_ASSETS.get(key))?.json()).toEqual({
+		version: 1,
+		scripts: [
+			{ path: 'Scripting Test/RFTest', source: 'a()' },
+			{ path: 'Scripting Test/Other', source: 'b()' },
+		],
+	})
+	const { results } = await env.DB.prepare(
+		'SELECT unity_asset_id,cloud_build_id,room_id,r2_key,created_by_account_id,disabled FROM studio_object_script'
+	).all()
+	expect(results).toEqual([
+		{
+			unity_asset_id: u,
+			cloud_build_id: lease.job.buildId,
+			room_id: 3000,
+			r2_key: key,
+			created_by_account_id: 42,
+			disabled: 0,
+		},
+	])
+
+	// A re-upload mints new bundle ids; the old export keeps its scripts.
+	await create()
+	const next = await claim()
+	const nextU = next.job.exports.find((item) => item.e === prefab)!.u
+	expect(nextU).not.toBe(u)
+	expect((await uploadArtifact(next)).status).toBe(200)
+	expect((await uploadScripts(next, doc)).status).toBe(200)
+	expect((await finishWithExports(next)).status).toBe(200)
+	expect(
+		(await env.DB.prepare('SELECT COUNT(*) AS n FROM studio_object_script').first<{ n: number }>())
+			?.n
+	).toBe(2)
+	expect(await env.CDN_ASSETS.head(key)).not.toBeNull()
+})
+
+it('refuses a scripts document that tags a prefab the build does not export', async () => {
+	await env.DB.prepare('DELETE FROM studio_object_script').run()
+	await create()
+	const lease = await claim()
+	expect((await uploadArtifact(lease)).status).toBe(200)
+	const doc = JSON.stringify({
+		version: 1,
+		scripts: [{ path: 'X', source: 'x()', asset: '306ff612-edbe-6874-4b98-a1d665be483d' }],
+	})
+	expect((await uploadScripts(lease, doc)).status).toBe(200)
+	const refused = await finishStagedWith(lease, [mainEntry(lease), scriptsEntry(lease)])
+	expect(refused.status).toBe(400)
+	expect(await env.DB.prepare('SELECT 1 FROM studio_object_script').first()).toBeNull()
+	// A malformed export id is not a scripts document at all.
+	for (const asset of ['306FF612-EDBE-6874-4B98-A1D665BE483D', 'object-1', 5])
+		expect(
+			(
+				await uploadScripts(
+					lease,
+					JSON.stringify({ version: 1, scripts: [{ path: 'X', source: 'x', asset }] })
+				)
+			).status
+		).toBe(400)
 })

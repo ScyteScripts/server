@@ -13,6 +13,7 @@ import {
 	getSubRoom,
 	getSubRoomSaveById,
 	hasStudioScriptingAccess,
+	objectScriptsKey,
 	publicStudioBundleFilename,
 	publishAvatarSave,
 	studioBundleR2Key,
@@ -33,6 +34,7 @@ import {
 	SCRIPTS_MAX_BYTES,
 	scriptsArtifactAllowed,
 	scriptsKey,
+	splitObjectScripts,
 } from './scripts'
 
 import type { Context } from 'hono'
@@ -657,6 +659,11 @@ const app = new Hono<App>()
 				return c.json(fail(SCRIPTS_ACCESS_ERROR), 403)
 			}
 		}
+		// Scripts on exported prefabs also go out per export bundle, so they follow the
+		// object into other rooms and inventions. The builder tags only prefabs this job
+		// exports; any other export id is a bad build.
+		const objectScripts = scripts ? splitObjectScripts(scripts.tagged, job.exports) : new Map()
+		if (!objectScripts) return c.json(fail('Scripts name a prefab this build does not export.'), 400)
 		for (const entry of staged ? [] : entries) {
 			if (entry.kind === SCRIPTS_KIND) continue
 			const file = form[entry.field] as File
@@ -705,11 +712,35 @@ const app = new Hono<App>()
 			// save's previous scripts key, so stale scripts never outlive their build.
 			const scriptsObjectKey = scripts ? scriptsKey(id) : null
 			if (scripts && scriptsObjectKey && job.kind !== 'avatar') {
-				await c.env.CDN_ASSETS.put(scriptsObjectKey, JSON.stringify(scripts), {
-					httpMetadata: { contentType: 'application/json' },
-				})
+				await c.env.CDN_ASSETS.put(
+					scriptsObjectKey,
+					JSON.stringify({ version: scripts.version, scripts: scripts.scripts }),
+					{ httpMetadata: { contentType: 'application/json' } }
+				)
 				keys.push(scriptsObjectKey)
 			}
+			if (job.kind !== 'avatar')
+				for (const [unityAssetId, doc] of objectScripts) {
+					const key = objectScriptsKey(id, unityAssetId)
+					await c.env.CDN_ASSETS.put(key, JSON.stringify(doc), {
+						httpMetadata: { contentType: 'application/json' },
+					})
+					keys.push(key)
+					writes.push(
+						c.env.DB.prepare(
+							"INSERT INTO studio_object_script (unity_asset_id,cloud_build_id,room_id,r2_key,created_by_account_id,created_at) SELECT ?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM studio_cloud_build_job WHERE cloud_build_id=? AND lease_token=? AND status='publishing') ON CONFLICT(unity_asset_id) DO NOTHING"
+						).bind(
+							unityAssetId,
+							id,
+							job.roomId,
+							key,
+							job.accountId,
+							new Date().toISOString(),
+							id,
+							lease.lease_token
+						)
+					)
+				}
 			// The exact submitted save is linked; a newer draft must never be replaced.
 			if (job.kind !== 'avatar')
 				writes.push(
