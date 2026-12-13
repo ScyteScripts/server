@@ -26,6 +26,13 @@ import {
 
 import { cleanupUploads, multipartArtifacts } from './artifact-multipart'
 import { parseMultipart } from './multipart'
+import {
+	parseScriptsDocument,
+	SCRIPTS_KIND,
+	SCRIPTS_MAX_BYTES,
+	scriptsArtifactAllowed,
+	scriptsKey,
+} from './scripts'
 
 import type { Context } from 'hono'
 import type { App, Env } from './context'
@@ -100,6 +107,7 @@ function isArtifact(value: unknown): value is Artifact {
 	)
 }
 function artifactAllowed(job: Job, entry: Artifact) {
+	if (entry.kind === SCRIPTS_KIND) return scriptsArtifactAllowed(job, entry)
 	return (
 		[job.unityAssetId, ...job.exports.map((item) => item.u)].includes(entry.unityAssetId) &&
 		job.targets.includes(entry.target) &&
@@ -110,6 +118,11 @@ function artifactAllowed(job: Job, entry: Artifact) {
 	)
 }
 function artifactLocation(job: Job, leaseToken: string, entry: Artifact) {
+	// A staged scripts document; finish copies the validated copy to `scriptsKey`.
+	if (entry.kind === SCRIPTS_KIND) {
+		const filename = `studio-builds/${job.buildId}/scripts.${leaseToken}.json`
+		return { filename, key: `roomunityasset/${filename}` }
+	}
 	const base = publicStudioBundleFilename(
 		job.roomId,
 		entry.unityAssetId,
@@ -481,8 +494,16 @@ const app = new Hono<App>()
 				fail('Artifact upload requires a Content-Length between 8 bytes and 64 MiB.'),
 				413
 			)
+		if (entry.kind === SCRIPTS_KIND && length > SCRIPTS_MAX_BYTES)
+			return c.json(fail('Scripts artifact exceeds 256 KiB.'), 413)
 		const bytes = await c.req.arrayBuffer()
-		if (bytes.byteLength !== length || new TextDecoder().decode(bytes.slice(0, 8)) !== 'UnityFS\0')
+		if (entry.kind === SCRIPTS_KIND) {
+			if (bytes.byteLength !== length || !parseScriptsDocument(bytes))
+				return c.json(fail('Artifact is not a valid scripts document.'), 400)
+		} else if (
+			bytes.byteLength !== length ||
+			new TextDecoder().decode(bytes.slice(0, 8)) !== 'UnityFS\0'
+		)
 			return c.json(fail('Artifact is not a UnityFS asset bundle.'), 400)
 		const hash = btoa(
 			String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
@@ -548,9 +569,12 @@ const app = new Hono<App>()
 		}
 		if (!Array.isArray(entries) || !entries.every(isArtifact))
 			return c.json(fail('Invalid build artifact metadata.'), 400)
+		// At most one scripts document rides along; it is not a bundle.
+		const bundleCount = entries.filter((entry) => entry.kind !== SCRIPTS_KIND).length
 		if (
 			!entries.length ||
-			entries.length > assets.size * job.targets.length * (job.kind === 'avatar' ? 3 : 2)
+			bundleCount > assets.size * job.targets.length * (job.kind === 'avatar' ? 3 : 2) ||
+			entries.length - bundleCount > 1
 		)
 			return c.json(fail('Missing build artifacts.'), 400)
 		const seen = new Set<string>()
@@ -565,6 +589,16 @@ const app = new Hono<App>()
 				)
 				if (object?.size && object.customMetadata?.studioHash)
 					stagedHashes.set(key, object.customMetadata.studioHash)
+			}
+			if (entry.kind === SCRIPTS_KIND) {
+				if (
+					!scriptsArtifactAllowed(job, entry) ||
+					(staged ? !stagedHashes.has(key) : !(file instanceof File) || file.size === 0) ||
+					seen.has(key)
+				)
+					return c.json(fail('Invalid build artifact.'), 400)
+				seen.add(key)
+				continue
 			}
 			if (
 				!assets.has(entry.unityAssetId) ||
@@ -589,7 +623,20 @@ const app = new Hono<App>()
 		)
 			return c.json(fail('An avatar material bundle is missing.'), 400)
 		const writes: D1PreparedStatement[] = []
+		// Validate the scripts document before the lease is locked for publishing.
+		const scriptsEntry = entries.find((entry) => entry.kind === SCRIPTS_KIND)
+		let scripts: ReturnType<typeof parseScriptsDocument> = null
+		if (scriptsEntry) {
+			const bytes = staged
+				? await (
+						await c.env.CDN_ASSETS.get(artifactLocation(job, lease.lease_token, scriptsEntry).key)
+					)?.arrayBuffer()
+				: await (form[scriptsEntry.field] as File).arrayBuffer()
+			scripts = bytes ? parseScriptsDocument(bytes) : null
+			if (!scripts) return c.json(fail('Artifact is not a valid scripts document.'), 400)
+		}
 		for (const entry of staged ? [] : entries) {
+			if (entry.kind === SCRIPTS_KIND) continue
 			const file = form[entry.field] as File
 			if (new TextDecoder().decode(await file.slice(0, 8).arrayBuffer()) !== 'UnityFS\0')
 				return c.json(fail('Artifact is not a UnityFS asset bundle.'), 400)
@@ -603,6 +650,7 @@ const app = new Hono<App>()
 		const keys: string[] = []
 		try {
 			for (const entry of entries) {
+				if (entry.kind === SCRIPTS_KIND) continue
 				const { filename, key } = artifactLocation(job, lease.lease_token, entry)
 				let hash = stagedHashes.get(`${entry.unityAssetId}:${entry.target}:${entry.kind}`)!
 				if (!staged) {
@@ -631,14 +679,28 @@ const app = new Hono<App>()
 			const serverDataKey = `roomunityasset/studio-builds/${id}/server-data.json`
 			await c.env.CDN_ASSETS.put(serverDataKey, JSON.stringify({ Exports: job.exports }))
 			keys.push(serverDataKey)
+			// Object scripts sit beside server-data.json. A build without them clears the
+			// save's previous scripts key, so stale scripts never outlive their build.
+			const scriptsObjectKey = scripts ? scriptsKey(id) : null
+			if (scripts && scriptsObjectKey && job.kind !== 'avatar') {
+				await c.env.CDN_ASSETS.put(scriptsObjectKey, JSON.stringify(scripts), {
+					httpMetadata: { contentType: 'application/json' },
+				})
+				keys.push(scriptsObjectKey)
+			}
 			// The exact submitted save is linked; a newer draft must never be replaced.
 			if (job.kind !== 'avatar')
 				writes.push(
 					c.env.DB.prepare(
-						"UPDATE subroom_save SET data=json_set(data,'$.UnityAssetId',?,'$.ServerData',json(?)) WHERE sub_room_data_save_id=? AND sub_room_id=? AND EXISTS (SELECT 1 FROM studio_cloud_build_job WHERE cloud_build_id=? AND lease_token=? AND status='publishing')"
+						`UPDATE subroom_save SET data=${
+							scriptsObjectKey
+								? "json_set(data,'$.UnityAssetId',?,'$.ServerData',json(?),'$.RecFlareScripts',?)"
+								: "json_remove(json_set(data,'$.UnityAssetId',?,'$.ServerData',json(?)),'$.RecFlareScripts')"
+						} WHERE sub_room_data_save_id=? AND sub_room_id=? AND EXISTS (SELECT 1 FROM studio_cloud_build_job WHERE cloud_build_id=? AND lease_token=? AND status='publishing')`
 					).bind(
 						job.unityAssetId,
 						JSON.stringify({ Exports: job.exports }),
+						...(scriptsObjectKey ? [scriptsObjectKey] : []),
 						job.saveId,
 						job.subRoomId,
 						id,
@@ -741,6 +803,12 @@ const app = new Hono<App>()
 				await Promise.all(keys.map((key) => c.env.CDN_ASSETS.delete(key)))
 				return c.json(fail('Build lease expired or target authorization/save removed.'), 409)
 			}
+			// The staged copy is no longer needed once scripts.json is published. A failed
+			// delete must not roll back the published build; it only leaves a stray object.
+			if (scriptsEntry)
+				await c.env.CDN_ASSETS.delete(
+					artifactLocation(job, lease.lease_token, scriptsEntry).key
+				).catch(() => {})
 		} catch (error) {
 			await Promise.all(keys.map((key) => c.env.CDN_ASSETS.delete(key)))
 			await c.env.DB.prepare(

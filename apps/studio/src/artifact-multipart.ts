@@ -3,6 +3,8 @@ import { Hono } from 'hono'
 
 import { presignUrl } from '@repo/hono-helpers'
 
+import { parseScriptsDocument, SCRIPTS_KIND, SCRIPTS_MAX_BYTES } from './scripts'
+
 import type { Artifact, Job } from './cloud-builds'
 import type { App, Env } from './context'
 
@@ -28,7 +30,12 @@ type Upload = {
 type Signer = { accountId: string; bucket: string; accessKeyId: string; secretAccessKey: string }
 export async function signPart(config: Signer, upload: Upload, number: number) {
 	const length = Math.min(PART_SIZE, upload.size - (number - 1) * PART_SIZE)
-	const headers = { 'Content-Length': String(length), 'Content-Type': 'application/octet-stream' }
+	// The builder PUTs a scripts document as JSON; bundles stay octet-stream.
+	const contentType =
+		(JSON.parse(upload.artifact) as Artifact).kind === SCRIPTS_KIND
+			? 'application/json'
+			: 'application/octet-stream'
+	const headers = { 'Content-Length': String(length), 'Content-Type': contentType }
 	const url = await presignUrl({
 		method: 'PUT',
 		host: `${config.accountId}.r2.cloudflarestorage.com`,
@@ -38,7 +45,7 @@ export async function signPart(config: Signer, upload: Upload, number: number) {
 		secretAccessKey: config.secretAccessKey,
 		expiresIn: 120,
 		query: { uploadId: upload.upload_id, partNumber: String(number) },
-		headers: { 'content-length': String(length), 'content-type': 'application/octet-stream' },
+		headers: { 'content-length': String(length), 'content-type': contentType },
 	})
 	return { url, headers, length }
 }
@@ -117,6 +124,8 @@ export function multipartArtifacts(
 			const body = await c.req.json<{ artifact: Artifact; size: number; hash: string }>()
 			if (Number.isSafeInteger(body.size) && body.size > MAX_BUNDLE_SIZE)
 				return c.json({ error: 'Bundle exceeds the 128 MiB upload limit.' }, 413)
+			if (body.artifact?.kind === SCRIPTS_KIND && body.size > SCRIPTS_MAX_BYTES)
+				return c.json({ error: 'Scripts artifact exceeds 256 KiB.' }, 413)
 			if (
 				!body.artifact ||
 				!allowed(job, body.artifact) ||
@@ -226,6 +235,9 @@ export function multipartArtifacts(
 					)
 				const object = await c.env.CDN_ASSETS.head(row.object_key)
 				if (!object || object.size !== row.size) throw new Error('Artifact size mismatch.')
+				// A scripts document is JSON, not UnityFS; it is small enough to keep whole.
+				const isScripts = (JSON.parse(row.artifact) as Artifact).kind === SCRIPTS_KIND
+				const whole: Uint8Array[] = []
 				const hash = createHash('sha256'),
 					prefix: number[] = []
 				let size = 0
@@ -241,13 +253,15 @@ export function multipartArtifacts(
 					if (chunk.byteLength !== length) throw new Error('Artifact range size mismatch.')
 					size += chunk.byteLength
 					hash.update(chunk)
+					if (isScripts) whole.push(chunk)
 					for (const byte of chunk.subarray(0, Math.max(0, 8 - prefix.length))) prefix.push(byte)
 				}
-				if (
-					size !== row.size ||
-					new TextDecoder().decode(new Uint8Array(prefix)) !== 'UnityFS\0' ||
-					hash.digest('base64') !== row.hash
-				)
+				const content = isScripts
+					? parseScriptsDocument(
+							whole.length === 1 ? whole[0] : new Uint8Array(Buffer.concat(whole))
+						) !== null
+					: new TextDecoder().decode(new Uint8Array(prefix)) === 'UnityFS\0'
+				if (size !== row.size || !content || hash.digest('base64') !== row.hash)
 					throw new Error('Artifact content verification failed.')
 				if (!(await active(c.env, row.build_id, row.lease)))
 					throw new Error('Build lease expired during verification.')

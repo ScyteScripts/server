@@ -7376,10 +7376,12 @@ describe('rooms endpoints', () => {
 			'GET /rooms/{roomId}/interactionby/me',
 			'GET /rooms/{roomId}/playerdata/me',
 			'GET /rooms/{roomId}/roles',
+			'GET /rooms/{roomId}/scripts',
 			'GET /rooms/{roomId}/similar',
 			'GET /rooms/{roomId}/subrooms/{subRoomId}/saves',
 			'GET /rooms/{roomId}/subrooms/{subRoomId}/saves/no_unity_assets',
 			'GET /rooms/{roomId}/subrooms/{subRoomId}/saves/{saveId}',
+			'GET /rooms/{roomId}/subrooms/{subRoomId}/scripts',
 			'GET /rooms/{roomId}/subrooms/{subRoomId}/unityasset',
 			'GET /roomserver/rooms/createdby/me',
 			'GET /showcase/{playerId}',
@@ -7641,6 +7643,92 @@ describe('studio room bundles', () => {
 			.bind(prefab, shared)
 			.run()
 	})
+
+	it('serves object scripts of current saves, carries them across in-game saves, and hides the key', async () => {
+		await reset()
+		const key = 'roomunityasset/studio-builds/123/scripts.json'
+		const scripts = [{ path: 'RFTest', source: 'export default 1' }]
+		await env.CDN_ASSETS.put(key, JSON.stringify({ version: 1, scripts }))
+		await env.DB.prepare(
+			"UPDATE subroom_save SET data=json_set(data,'$.ServerData',json('{\"Exports\":[]}'),'$.RecFlareScripts',?1) WHERE sub_room_id=99011"
+		)
+			.bind(key)
+			.run()
+		const get = (path: string, headers: Record<string, string> = {}) =>
+			SELF.fetch(`${ORIGIN}${path}`, { headers })
+
+		expect(await (await get('/rooms/9901/scripts')).json()).toEqual({
+			version: 1,
+			subrooms: [{ subRoomId: 99011, scripts }],
+		})
+		const one = await get('/rooms/9901/subrooms/99011/scripts')
+		expect(one.status).toBe(200)
+		expect(one.headers.get('content-type')).toContain('application/json')
+		expect(await one.json()).toEqual({ version: 1, scripts })
+		expect(await (await get('/rooms/9902/scripts')).json()).toEqual({ version: 1, subrooms: [] })
+		expect(await (await get('/rooms/9902/subrooms/99021/scripts')).json()).toEqual({
+			version: 1,
+			scripts: [],
+		})
+		expect((await get('/rooms/9901/subrooms/99021/scripts')).status).toBe(404)
+		expect((await get('/rooms/9999999/scripts')).status).toBe(404)
+
+		// The key is server-only: no room or save read carries it.
+		const auth = await bearer('1', ['developer'])
+		expect(await (await get('/rooms/9901', auth)).text()).not.toContain('RecFlareScripts')
+		expect(await (await get('/rooms/9901/subrooms/99011/saves', auth)).text()).not.toContain(
+			'RecFlareScripts'
+		)
+
+		// An in-game save reusing the baked asset keeps the build's scripts.
+		const saved = await SELF.fetch(`${ORIGIN}/rooms/9901/subrooms/99011/data`, {
+			method: 'POST',
+			headers: { ...(await bearer('1')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				UnityAssetId: ASSET,
+				SubRoomData: { Filename: 'in-game-save' },
+				AutoPublish: true,
+			}),
+		})
+		expect(saved.status).toBe(200)
+		expect(await saved.text()).not.toContain('RecFlareScripts')
+		expect(await (await get('/rooms/9901/subrooms/99011/scripts')).json()).toEqual({
+			version: 1,
+			scripts,
+		})
+
+		// A key that is not a build's scripts document is ignored.
+		await env.DB.prepare(
+			"UPDATE subroom_save SET data=json_set(data,'$.RecFlareScripts','roomunityasset/other.json') WHERE sub_room_id=99011"
+		).run()
+		await env.CDN_ASSETS.put('roomunityasset/other.json', JSON.stringify({ version: 1, scripts }))
+		expect(await (await get('/rooms/9901/scripts')).json()).toEqual({ version: 1, subrooms: [] })
+		await env.DB.prepare(
+			"UPDATE subroom_save SET data=json_set(data,'$.RecFlareScripts',?1) WHERE sub_room_id=99011"
+		)
+			.bind(key)
+			.run()
+
+		// Per-room kill switch.
+		await env.DB.prepare(
+			"UPDATE room SET data=json_set(data,'$.RecFlareScriptsDisabled',json('true')) WHERE room_id=9901"
+		).run()
+		expect(await (await get('/rooms/9901/scripts')).json()).toEqual({ version: 1, subrooms: [] })
+		expect(await (await get('/rooms/9901/subrooms/99011/scripts')).json()).toEqual({
+			version: 1,
+			scripts: [],
+		})
+
+		// An unpublished room follows GET /rooms/:id: hidden from strangers, served to its creator.
+		await env.DB.prepare(
+			"UPDATE room SET data=json_set(json_remove(data,'$.RecFlareScriptsDisabled'),'$.Accessibility',0) WHERE room_id=9901"
+		).run()
+		expect((await get('/rooms/9901/scripts')).status).toBe(404)
+		expect((await get('/rooms/9901/subrooms/99011/scripts')).status).toBe(404)
+		expect(
+			await (await get('/rooms/9901/subrooms/99011/scripts', await bearer('1'))).json()
+		).toEqual({ version: 1, scripts })
+	}, 30_000)
 
 	it('loads baked bundles onto the room and serves the unity asset', async () => {
 		await reset()

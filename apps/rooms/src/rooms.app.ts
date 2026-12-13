@@ -647,6 +647,64 @@ async function canSeeRoom(c: Context<App>, room: Room): Promise<boolean> {
 	return hasFriendInRoom(c.env.DB, accountId, roomId)
 }
 
+/** The R2 key shape the `studio` worker writes for a cloud build's object scripts. */
+const SCRIPTS_KEY = /^roomunityasset\/studio-builds\/[0-9]+\/scripts\.json$/
+
+interface ObjectScript {
+	path: string
+	source: string
+}
+
+/**
+ * Object scripts of a room's subrooms, by subroom id, read from each CURRENT save's
+ * `RecFlareScripts` key (server-only; parsed saves drop it). Null when the room does not
+ * exist or the caller may not see it. Subrooms without scripts are left out.
+ */
+async function roomScripts(
+	c: Context<App>,
+	roomId: number,
+	subRoomId?: number
+): Promise<{ room: Room; scripts: Map<number, ObjectScript[]> } | null> {
+	const room = await getRoomById(c.env.DB, roomId)
+	if (!room || !(await canSeeRoom(c, room))) return null
+	const scripts = new Map<number, ObjectScript[]>()
+	if ((room as Record<string, unknown>).RecFlareScriptsDisabled === true) return { room, scripts }
+	const { results } = await c.env.DB.prepare(
+		`SELECT s.sub_room_id AS id, json_extract(sv.data, '$.RecFlareScripts') AS k
+		 FROM subroom s JOIN subroom_save sv
+		 ON sv.sub_room_data_save_id = s.current_save_id AND sv.sub_room_id = s.sub_room_id
+		 WHERE s.room_id = ?1 AND (?2 IS NULL OR s.sub_room_id = ?2)
+		 AND json_type(sv.data, '$.RecFlareScripts') = 'text'
+		 ORDER BY s.sub_room_id`
+	)
+		.bind(roomId, subRoomId ?? null)
+		.all<{ id: number; k: string }>()
+	for (const row of results) {
+		if (!SCRIPTS_KEY.test(row.k)) continue
+		const object = await c.env.CDN_ASSETS.get(row.k)
+		if (!object) continue
+		try {
+			const doc = await object.json<{ version?: unknown; scripts?: unknown }>()
+			if (doc?.version !== 1 || !Array.isArray(doc.scripts)) continue
+			const list = doc.scripts.filter(
+				(item): item is ObjectScript =>
+					typeof item === 'object' &&
+					item !== null &&
+					typeof (item as ObjectScript).path === 'string' &&
+					typeof (item as ObjectScript).source === 'string'
+			)
+			if (list.length)
+				scripts.set(
+					row.id,
+					list.map(({ path, source }) => ({ path, source }))
+				)
+		} catch {
+			// A corrupt document serves as no scripts rather than failing the room.
+		}
+	}
+	return { room, scripts }
+}
+
 /**
  * Whether the `:playerId` in the path is banned from the `:roomId` in it — the read behind
  * both `isBanned` routes, which differ only in the envelope they wrap the answer in.
@@ -5790,6 +5848,61 @@ const app = new Hono<App>()
 			if (!room || !(await canSeeRoom(c, room))) return c.notFound()
 			filterRoomUnityAssets(room, unityAssetTargetQuery(c))
 			return c.json(serveRoom(room))
+		}
+	)
+
+	// Object scripts a Studio cloud build attached to each subroom's CURRENT save. Public
+	// like the room itself: an unpublished room is a 404 to anyone `GET /rooms/:id` would
+	// refuse. `RecFlareScriptsDisabled: true` on the room's data switches them all off.
+	.get(
+		'/rooms/:roomId{[0-9]+}/scripts',
+		describeRoute({
+			tags: ['Rooms'],
+			summary: 'Object scripts for every subroom of a room',
+			description: [
+				'`{ version: 1, subrooms: [{ subRoomId, scripts: [{ path, source }] }] }` for each',
+				'subroom whose current save has a Studio cloud build with scripts. `subrooms` is',
+				'empty when none do, or when the room sets `RecFlareScriptsDisabled: true`.',
+				'Visibility follows `GET /rooms/:id`.',
+			].join(' '),
+			parameters: [roomIdParam],
+			responses: {
+				200: { description: 'The room’s object scripts' },
+				404: { description: 'No such room' },
+			},
+		}),
+		async (c) => {
+			const found = await roomScripts(c, Number.parseInt(c.req.param('roomId'), 10))
+			if (!found) return c.notFound()
+			c.header('Cache-Control', 'no-cache')
+			return c.json({
+				version: 1,
+				subrooms: [...found.scripts].map(([subRoomId, scripts]) => ({ subRoomId, scripts })),
+			})
+		}
+	)
+	.get(
+		'/rooms/:roomId{[0-9]+}/subrooms/:subRoomId{[0-9]+}/scripts',
+		describeRoute({
+			tags: ['Subrooms'],
+			summary: 'Object scripts for one subroom',
+			description: [
+				'`{ version: 1, scripts: [{ path, source }] }` from the subroom’s current save; an',
+				'empty list when it has none or the room sets `RecFlareScriptsDisabled: true`.',
+				'Visibility follows `GET /rooms/:id`.',
+			].join(' '),
+			parameters: [roomIdParam, subRoomIdParam],
+			responses: {
+				200: { description: 'The subroom’s object scripts' },
+				404: { description: 'No such room or subroom' },
+			},
+		}),
+		async (c) => {
+			const subRoomId = Number.parseInt(c.req.param('subRoomId'), 10)
+			const found = await roomScripts(c, Number.parseInt(c.req.param('roomId'), 10), subRoomId)
+			if (!found || !findSubRoom(found.room, subRoomId)) return c.notFound()
+			c.header('Cache-Control', 'no-cache')
+			return c.json({ version: 1, scripts: found.scripts.get(subRoomId) ?? [] })
 		}
 	)
 

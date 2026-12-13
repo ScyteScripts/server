@@ -848,3 +848,199 @@ it.each(['expired lease', 'deleted save'])(
 		}
 	}
 )
+
+const SCRIPTS_DOC = JSON.stringify({
+	version: 1,
+	scripts: [{ path: 'RFTest', source: 'export default () => 1', extra: true }],
+})
+function scriptsEntry(lease: Awaited<ReturnType<typeof claim>>, overrides = {}) {
+	return {
+		field: 'bundle1',
+		unityAssetId: lease.job.unityAssetId,
+		target: 0,
+		kind: 'scripts',
+		version: 1,
+		fileName: 'scripts.json',
+		...overrides,
+	}
+}
+function uploadScripts(
+	lease: Awaited<ReturnType<typeof claim>>,
+	body = SCRIPTS_DOC,
+	overrides = {}
+) {
+	return SELF.fetch(origin + `/internal/cloud-builds/${lease.job.buildId}/artifacts`, {
+		method: 'POST',
+		headers: {
+			...worker,
+			'Content-Type': 'application/json',
+			'X-Studio-Lease': lease.leaseToken,
+			'X-Studio-Artifact': JSON.stringify(scriptsEntry(lease, overrides)),
+			'Content-Length': String(new TextEncoder().encode(body).length),
+		},
+		body,
+	})
+}
+function finishStagedWith(lease: Awaited<ReturnType<typeof claim>>, entries: unknown[]) {
+	const form = new FormData()
+	form.set('leaseToken', lease.leaseToken)
+	form.set('artifacts', JSON.stringify(entries))
+	form.set('staged', 'true')
+	return SELF.fetch(origin + `/internal/cloud-builds/${lease.job.buildId}/finish`, {
+		method: 'POST',
+		headers: worker,
+		body: form,
+	})
+}
+const mainEntry = (lease: Awaited<ReturnType<typeof claim>>) => JSON.parse(artifacts(lease))[0]
+const saveScriptsKey = async () =>
+	(
+		await env.DB.prepare(
+			"SELECT json_extract(data,'$.RecFlareScripts') AS k FROM subroom_save WHERE sub_room_data_save_id=3002"
+		).first<{ k: string | null }>()
+	)?.k ?? null
+
+it('rejects scripts artifacts that are not the contract JSON or not a room build target 0', async () => {
+	await create()
+	const lease = await claim()
+	const many = JSON.stringify({
+		version: 1,
+		scripts: Array.from({ length: 201 }, (_, i) => ({ path: `A${i}`, source: '' })),
+	})
+	for (const body of [
+		'UnityFS\0not json',
+		'{"version":2,"scripts":[]}',
+		'{"version":1}',
+		'{"version":1,"scripts":[{"path":"","source":"x"}]}',
+		'{"version":1,"scripts":[{"path":"A","source":5}]}',
+		JSON.stringify({ version: 1, scripts: [{ path: 'x'.repeat(513), source: '' }] }),
+		many,
+	])
+		expect((await uploadScripts(lease, body)).status).toBe(400)
+	expect((await uploadScripts(lease, SCRIPTS_DOC, { target: 2 })).status).toBe(400)
+	expect(
+		(await uploadScripts(lease, SCRIPTS_DOC, { unityAssetId: crypto.randomUUID() })).status
+	).toBe(400)
+	const big = JSON.stringify({
+		version: 1,
+		scripts: [{ path: 'A', source: 'x'.repeat(256 * 1024) }],
+	})
+	expect((await uploadScripts(lease, big)).status).toBe(413)
+	// A scripts document is never accepted where a bundle is expected, nor a bundle as scripts.
+	expect((await uploadArtifact(lease, {}, SCRIPTS_DOC)).status).toBe(400)
+})
+
+it('publishes a staged scripts document next to server-data.json and links it on the save', async () => {
+	await create()
+	const lease = await claim()
+	expect((await uploadArtifact(lease)).status).toBe(200)
+	expect((await uploadScripts(lease)).status).toBe(200)
+	expect((await finishStagedWith(lease, [mainEntry(lease), scriptsEntry(lease)])).status).toBe(200)
+	const key = `roomunityasset/studio-builds/${lease.job.buildId}/scripts.json`
+	expect(await saveScriptsKey()).toBe(key)
+	expect(await (await env.CDN_ASSETS.get(key))?.json()).toEqual({
+		version: 1,
+		scripts: [{ path: 'RFTest', source: 'export default () => 1' }],
+	})
+	expect(
+		await env.CDN_ASSETS.head(
+			`roomunityasset/studio-builds/${lease.job.buildId}/scripts.${lease.leaseToken}.json`
+		)
+	).toBeNull()
+	expect(await env.DB.prepare("SELECT 1 FROM unity_asset WHERE kind='scripts'").first()).toBeNull()
+	// The UnityAssetId/ServerData link is unchanged by the extra key.
+	const save = await env.DB.prepare(
+		"SELECT json_extract(data,'$.UnityAssetId') AS asset, json_extract(data,'$.ServerData') AS server FROM subroom_save WHERE sub_room_data_save_id=3002"
+	).first<{ asset: string; server: string }>()
+	expect(save).toEqual({ asset: lease.job.unityAssetId, server: '{"Exports":[]}' })
+
+	// The next build without scripts clears the key.
+	await create()
+	const next = await claim()
+	expect((await finish(next, artifacts(next))).status).toBe(200)
+	expect(await saveScriptsKey()).toBeNull()
+})
+
+it('refuses a finish that names scripts never uploaded, duplicates, or avatar-only kinds', async () => {
+	await create()
+	const lease = await claim()
+	expect((await uploadArtifact(lease)).status).toBe(200)
+	expect((await finishStagedWith(lease, [mainEntry(lease), scriptsEntry(lease)])).status).toBe(400)
+	expect((await uploadScripts(lease)).status).toBe(200)
+	expect(
+		(
+			await finishStagedWith(lease, [
+				mainEntry(lease),
+				scriptsEntry(lease),
+				scriptsEntry(lease, { version: 3 }),
+			])
+		).status
+	).toBe(400)
+	expect((await finishStagedWith(lease, [scriptsEntry(lease)])).status).toBe(400)
+	expect((await finishStagedWith(lease, [mainEntry(lease), scriptsEntry(lease)])).status).toBe(200)
+})
+
+it('accepts a scripts file in an unstaged finish and validates it', async () => {
+	await create()
+	const lease = await claim()
+	const form = builtArtifacts(lease)
+	form.set('artifacts', JSON.stringify([mainEntry(lease), scriptsEntry(lease)]))
+	form.set('bundle', new File(['UnityFS\0test-fixture-bundle'], 'bundle.assetbundle'))
+	form.set('bundle1', new File(['{"version":1,"scripts":"no"}'], 'scripts.json'))
+	expect((await finishBuild(lease, form)).status).toBe(400)
+	form.set('bundle1', new File([SCRIPTS_DOC], 'scripts.json', { type: 'application/json' }))
+	expect((await finishBuild(lease, form)).status).toBe(200)
+	expect(await saveScriptsKey()).toBe(
+		`roomunityasset/studio-builds/${lease.job.buildId}/scripts.json`
+	)
+})
+
+it('verifies a multipart scripts upload as JSON instead of UnityFS', async () => {
+	await create()
+	const lease = await claim()
+	const upload = async (text: string, version: number) => {
+		const data = new TextEncoder().encode(text)
+		const start = await multipartRequest(lease, 'start', {
+			artifact: scriptsEntry(lease, { version }),
+			size: data.length,
+			hash: createHash('sha256').update(data).digest('base64'),
+		})
+		expect(start.status).toBe(200)
+		const { id } = await start.json<{ id: string }>()
+		// The builder PUTs the scripts part as JSON, so it is signed for that type.
+		const signed = await (
+			await multipartRequest(lease, `${id}/part/1`)
+		).json<{ url: string; headers: Record<string, string> }>()
+		expect(signed.headers).toEqual({
+			'Content-Length': String(data.length),
+			'Content-Type': 'application/json',
+		})
+		expect(new URL(signed.url).searchParams.get('X-Amz-SignedHeaders')).toContain('content-type')
+		const row = await env.DB.prepare(
+			'SELECT object_key,upload_id FROM studio_artifact_upload WHERE id=?'
+		)
+			.bind(id)
+			.first<{ object_key: string; upload_id: string }>()
+		const part = await env.CDN_ASSETS.resumeMultipartUpload(
+			row!.object_key,
+			row!.upload_id
+		).uploadPart(1, data)
+		return multipartRequest(lease, `${id}/complete`, { parts: [part] })
+	}
+	expect((await upload('UnityFS\0not a scripts document', 7)).status).toBe(500)
+	expect((await upload(SCRIPTS_DOC, 1)).status).toBe(200)
+	expect(
+		(
+			await multipartRequest(lease, 'start', {
+				artifact: scriptsEntry(lease, { version: 9 }),
+				size: 256 * 1024 + 1,
+				hash: btoa('x'.repeat(32)),
+			})
+		).status
+	).toBe(413)
+	expect((await uploadArtifact(lease)).status).toBe(200)
+	expect((await finishStagedWith(lease, [mainEntry(lease), scriptsEntry(lease)])).status).toBe(200)
+	expect(await saveScriptsKey()).toBe(
+		`roomunityasset/studio-builds/${lease.job.buildId}/scripts.json`
+	)
+})

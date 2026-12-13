@@ -2141,6 +2141,7 @@ export async function saveSubRoomData(
 	// asset. Its export manifest belongs to that asset and is needed again on the
 	// save's immediate reload (prefabs/materials live in separate bundles).
 	// A new Studio source upload must wait for its own cloud-build manifest.
+	let carriesStudioBuild = false
 	if (
 		!input.unitySource &&
 		typeof input.unityAssetId === 'string' &&
@@ -2149,6 +2150,7 @@ export async function saveSubRoomData(
 		previous.ServerData != null
 	) {
 		saveData.ServerData = previous.ServerData
+		carriesStudioBuild = true
 	}
 	if (
 		!input.unitySource &&
@@ -2167,6 +2169,10 @@ export async function saveSubRoomData(
 	}
 	const save = await insertSubRoomSave(db, subRoomId, saveData)
 	const saveId = Number(save.SubRoomDataSaveId)
+	// The cloud build's object scripts belong to the reused asset too. They stay in the
+	// stored blob only (see {@link SAVE_SERVER_ONLY_KEYS}), so copy them row to row.
+	if (carriesStudioBuild && typeof previous?.SubRoomDataSaveId === 'number')
+		await carrySubRoomSaveScripts(db, previous.SubRoomDataSaveId, saveId)
 	sub.DataSavedAt = new Date().toISOString()
 	if (input.persistenceVersion !== undefined) sub.PersistenceVersion = input.persistenceVersion
 	if (input.inventionUsage !== undefined) sub.InventionUsage = input.inventionUsage
@@ -3177,12 +3183,44 @@ interface SubRoomSaveRow {
 	data: string
 }
 
+/**
+ * Save-blob keys that only the server reads. They are dropped from every materialized save,
+ * so no client DTO carries them. `RecFlareScripts` is the R2 key of the object-scripts
+ * document a Studio cloud build wrote (`studio` worker, served by `rooms`
+ * `GET /rooms/:id/scripts`).
+ */
+export const SAVE_SERVER_ONLY_KEYS = ['RecFlareScripts'] as const
+
 /** Materialize a save row, with its two id columns authoritative over the blob. */
-const parseSubRoomSaveRow = (row: SubRoomSaveRow): SubRoomDataSave => ({
-	...(JSON.parse(row.data) as SubRoomDataSave),
-	SubRoomDataSaveId: row.sub_room_data_save_id,
-	SubRoomId: row.sub_room_id,
-})
+const parseSubRoomSaveRow = (row: SubRoomSaveRow): SubRoomDataSave => {
+	const data = JSON.parse(row.data) as SubRoomDataSave
+	for (const key of SAVE_SERVER_ONLY_KEYS) delete (data as Record<string, unknown>)[key]
+	return {
+		...data,
+		SubRoomDataSaveId: row.sub_room_data_save_id,
+		SubRoomId: row.sub_room_id,
+	}
+}
+
+/**
+ * Copy a save's `RecFlareScripts` key onto another save row. Does nothing when the source
+ * save has none. Done in SQL because materialized saves never carry the key.
+ */
+export async function carrySubRoomSaveScripts(
+	db: D1Database,
+	fromSaveId: number,
+	toSaveId: number
+): Promise<void> {
+	await db
+		.prepare(
+			`UPDATE subroom_save SET data = json_set(data, '$.RecFlareScripts',
+			 (SELECT json_extract(data, '$.RecFlareScripts') FROM subroom_save WHERE sub_room_data_save_id = ?2))
+			 WHERE sub_room_data_save_id = ?1
+			 AND (SELECT json_type(data, '$.RecFlareScripts') FROM subroom_save WHERE sub_room_data_save_id = ?2) = 'text'`
+		)
+		.bind(toSaveId, fromSaveId)
+		.run()
+}
 
 /** Serialize a save for storage — the id columns own those two fields, not the blob. */
 const serializeSubRoomSave = (save: SubRoomDataSave): string => {
