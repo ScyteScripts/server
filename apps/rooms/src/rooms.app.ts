@@ -47,6 +47,12 @@ import {
 	getRoomBans,
 	getRoomBoostCount,
 	getRoomById,
+	OBJECT_SCRIPT_ASSET_ID,
+	OBJECT_SCRIPTS_BULK_MAX_BYTES,
+	OBJECT_SCRIPTS_BULK_MAX_IDS,
+	OBJECT_SCRIPTS_KEY,
+	objectScriptMayWriteRoom,
+	servableObjectScripts,
 	getRoomByName,
 	getRoomExperience,
 	getRoomsByCreator,
@@ -717,6 +723,84 @@ async function roomScripts(
 }
 
 /**
+ * Object scripts by Studio export bundle id (`u`), for objects spawned outside the room
+ * load: inventions, other rooms, extra copies. Ids that have no scripts, whose author lost
+ * the `scripting` access bit, or that staff switched off are left out, as are ids past the
+ * byte budget, which come back in `more` for a follow-up request. When `roomId` names a
+ * room with `RecFlareScriptsDisabled: true`, nothing is served and `disabled` is true.
+ */
+async function objectScriptsByAsset(
+	c: Context<App>,
+	ids: string[],
+	roomId: number | null
+): Promise<{
+	version: 1
+	disabled: boolean
+	assets: Array<{ unityAssetId: string; scripts: ObjectScript[] }>
+	more: string[]
+}> {
+	const answer = {
+		version: 1 as const,
+		disabled: false,
+		assets: [] as Array<{ unityAssetId: string; scripts: ObjectScript[] }>,
+		more: [] as string[],
+	}
+	if (roomId !== null) {
+		const room = await getRoomById(c.env.DB, roomId)
+		if ((room as Record<string, unknown> | null)?.RecFlareScriptsDisabled === true) {
+			answer.disabled = true
+			return answer
+		}
+	}
+	const rows = new Map(
+		(await servableObjectScripts(c.env.DB, ids)).map((row) => [row.unityAssetId, row])
+	)
+	let bytes = 0
+	for (const id of ids) {
+		const row = rows.get(id)
+		if (!row || !OBJECT_SCRIPTS_KEY.test(row.key)) continue
+		if (bytes >= OBJECT_SCRIPTS_BULK_MAX_BYTES) {
+			answer.more.push(id)
+			continue
+		}
+		const object = await c.env.CDN_ASSETS.get(row.key)
+		if (!object) continue
+		try {
+			const doc = await object.json<{ version?: unknown; scripts?: unknown }>()
+			if (doc?.version !== 1 || !Array.isArray(doc.scripts)) continue
+			const scripts = doc.scripts
+				.filter(
+					(item): item is ObjectScript =>
+						typeof item === 'object' &&
+						item !== null &&
+						typeof (item as ObjectScript).path === 'string' &&
+						typeof (item as ObjectScript).source === 'string'
+				)
+				.map(({ path, source }) => ({ path, source }))
+			if (!scripts.length) continue
+			bytes += object.size
+			answer.assets.push({ unityAssetId: id, scripts })
+		} catch {
+			// A corrupt document serves as no scripts rather than failing the request.
+		}
+	}
+	return answer
+}
+
+/** `?roomId=` / body `roomId`: a positive integer, else null (no room flag applies). */
+function optionalRoomId(value: unknown): number | null {
+	const id = typeof value === 'number' ? value : Number.parseInt(String(value ?? ''), 10)
+	return Number.isSafeInteger(id) && id > 0 ? id : null
+}
+
+/**
+ * Object scripts change only by revocation (author access, staff kill switch, a room's
+ * switch), never in content: one `u` is one build. Five minutes bounds how long a
+ * revocation can lag behind in a shared cache; the client also keeps them per session.
+ */
+const OBJECT_SCRIPTS_CACHE = 'public, max-age=300'
+
+/**
  * Read a request body of at most `maxBytes`. Null when it is larger, by its declared
  * `Content-Length` or by what actually arrives, so an oversized upload is refused without
  * being buffered whole.
@@ -794,6 +878,20 @@ async function scriptDataTarget(
 				'forbidden',
 				'Only the room’s creator, co-owners and staff may write room data.'
 			)
+		// The client patch names the export bundle a script came from when it is not one of
+		// the room's own scene scripts (an invention or another room's object). Such a script
+		// runs with the token of whoever's client it is on, the room owner's included, so it
+		// may write the shared scope only if this room built it.
+		const origin = c.req.header('X-RecFlare-Script-Origin')?.trim().toLowerCase()
+		if (shared && origin) {
+			if (!OBJECT_SCRIPT_ASSET_ID.test(origin) || !(await objectScriptMayWriteRoom(c.env.DB, origin, roomId)))
+				return scriptDataError(
+					c,
+					403,
+					'origin_forbidden',
+					'A script from another room or an invention may not write this room’s data.'
+				)
+		}
 	}
 	return { roomId, owner: shared ? ROOM_SCOPE : accountId, disabled }
 }
@@ -6006,6 +6104,78 @@ const app = new Hono<App>()
 			if (!found || !findSubRoom(found.room, subRoomId)) return c.notFound()
 			c.header('Cache-Control', 'no-cache')
 			return c.json({ version: 1, scripts: found.scripts.get(subRoomId) ?? [] })
+		}
+	)
+
+	// Object scripts by Studio export bundle id, for objects that load outside the room load
+	// (inventions, other rooms, extra copies). Public like the bundles themselves.
+	.post(
+		'/unity_assets/scripts/bulk',
+		describeRoute({
+			tags: ['Subrooms'],
+			summary: 'Object scripts for Studio export bundles',
+			description: [
+				'JSON body `{ ids: [unityAssetId...], roomId? }`, at most',
+				`${OBJECT_SCRIPTS_BULK_MAX_IDS} ids. Answers`,
+				'`{ version: 1, disabled, assets: [{ unityAssetId, scripts: [{ path, source }] }], more }`.',
+				'`path` is relative to the instantiated prefab root. An id is left out when it has',
+				'no scripts, its author no longer has custom scripting access, or staff switched it',
+				'off. Ids past the 1 MiB budget come back in `more`. When `roomId` (the room the',
+				'objects spawn in) sets `RecFlareScriptsDisabled: true`, `assets` is empty and',
+				'`disabled` is true.',
+			].join(' '),
+			responses: {
+				200: { description: 'The scripts of each servable id' },
+				400: { description: 'Not JSON, `ids` not a list, or too many ids' },
+			},
+		}),
+		async (c) => {
+			const raw = await readBodyCapped(c.req.raw, 16 * 1024)
+			if (!raw) return c.json({ error: 'too_large' }, 413)
+			let body: { ids?: unknown; roomId?: unknown }
+			try {
+				body = JSON.parse(new TextDecoder().decode(raw)) as typeof body
+			} catch {
+				return c.json({ error: 'bad_request' }, 400)
+			}
+			if (!body || typeof body !== 'object' || !Array.isArray(body.ids))
+				return c.json({ error: 'bad_request' }, 400)
+			const ids = [
+				...new Set(
+					body.ids
+						.filter((id): id is string => typeof id === 'string')
+						.map((id) => id.trim().toLowerCase())
+						.filter((id) => OBJECT_SCRIPT_ASSET_ID.test(id))
+				),
+			]
+			if (ids.length > OBJECT_SCRIPTS_BULK_MAX_IDS) return c.json({ error: 'too_many_ids' }, 400)
+			c.header('Cache-Control', OBJECT_SCRIPTS_CACHE)
+			return c.json(await objectScriptsByAsset(c, ids, optionalRoomId(body.roomId)))
+		}
+	)
+	.get(
+		'/unity_assets/:unityAssetId/scripts',
+		describeRoute({
+			tags: ['Subrooms'],
+			summary: 'Object scripts for one Studio export bundle',
+			description: [
+				'`{ version: 1, disabled, scripts: [{ path, source }] }` for one export bundle id,',
+				'under the same rules as `POST /unity_assets/scripts/bulk`; `?roomId=` applies that',
+				'room’s `RecFlareScriptsDisabled`. An empty list when nothing is servable.',
+			].join(' '),
+			responses: { 200: { description: 'The export’s scripts' } },
+		}),
+		async (c) => {
+			const id = c.req.param('unityAssetId').trim().toLowerCase()
+			const found = OBJECT_SCRIPT_ASSET_ID.test(id)
+				? await objectScriptsByAsset(c, [id], optionalRoomId(c.req.query('roomId')))
+				: null
+			c.header('Cache-Control', OBJECT_SCRIPTS_CACHE)
+			return c.json({
+				version: 1,
+				disabled: found?.disabled ?? false,
+				scripts: found?.assets[0]?.scripts ?? [],
+			})
 		}
 	)
 
