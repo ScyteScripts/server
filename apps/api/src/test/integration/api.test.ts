@@ -29,6 +29,8 @@ import {
 	ROOM_INSTANCE_SCHEMA_DDL,
 	ROOM_SCHEMA_DDL,
 	seedRoomWithSubRooms,
+	ROOM_INVITE_SCHEMA_DDL,
+	STUDIO_OBJECT_SCRIPT_SCHEMA_DDL,
 	SUBROOM_SCHEMA_DDL,
 	SUPPORTED_GAME_VERSIONS,
 } from '@repo/domain'
@@ -157,6 +159,9 @@ beforeAll(async () => {
 	// Subrooms live in their own table now; getRoomById hydrates from it, so create it and
 	// split each seeded room's subrooms into it (mirrors the rooms worker's 0007 migration).
 	for (const stmt of SUBROOM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// Invention saves check scripted Studio exports against the room that built them.
+	for (const stmt of [...STUDIO_OBJECT_SCRIPT_SCHEMA_DDL, ...ROOM_INVITE_SCHEMA_DDL])
+		await env.DB.prepare(stmt).run()
 	for (const r of TEST_ROOMS) await seedRoomWithSubRooms(env.DB, r as Record<string, unknown>)
 
 	// Accounts table (matching the auth worker's migration) — uploadsaved records
@@ -4734,6 +4739,63 @@ describe('public endpoints', () => {
 				ReferencedInventions: [39],
 			})
 		}
+	})
+
+	test('an invention keeps a scripted Studio export only when the saver has a claim to it', async () => {
+		const privateU = '66666666-3333-4444-8555-666666666661'
+		const publicU = '66666666-3333-4444-8555-666666666662'
+		const plain = '66666666-3333-4444-8555-666666666663'
+		for (const [RoomId, Accessibility] of [
+			[99701, 0],
+			[99702, 1],
+		])
+			await seedRoomWithSubRooms(env.DB, {
+				RoomId,
+				Name: `Scripted${RoomId}`,
+				CreatorAccountId: 99700,
+				Accessibility,
+				Roles: [],
+				SubRooms: [],
+			})
+		for (const [id, roomId] of [
+			[privateU, 99701],
+			[publicU, 99702],
+		] as const)
+			await env.DB.prepare(
+				"INSERT INTO studio_object_script (unity_asset_id,cloud_build_id,room_id,r2_key,created_by_account_id,created_at) VALUES (?,'1',?,'k',99700,'now')"
+			)
+				.bind(id, roomId)
+				.run()
+		const save = async (player: string, extra: Record<string, unknown>) => {
+			const response = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+				method: 'POST',
+				headers: { ...(await bearer(player)), 'Content-Type': 'application/json' },
+				body: JSON.stringify({ name: 'Scripted Object', inventionDataFilename: 'scripted.inv', ...extra }),
+			})
+			const { Value } = (await response.json()) as { Value: { Invention: { InventionId: number } } }
+			const version = await exports.default.fetch(
+				`${ORIGIN}/api/inventions/v1/version?inventionId=${Value.Invention.InventionId}&version=1`
+			)
+			return {
+				id: Value.Invention.InventionId,
+				ids: ((await version.json()) as { ReferencedUnityAssetIds: string[] }).ReferencedUnityAssetIds,
+			}
+		}
+		// A stranger cannot spread a private room's scripted object; public ones and unscripted
+		// bundles pass as before.
+		const stranger = await save('7373', {
+			referencedUnityAssetIds: [privateU, publicU.toUpperCase(), plain],
+		})
+		expect(stranger.ids).toEqual([publicU.toUpperCase(), plain])
+		// The room's creator may.
+		const creator = await save('99700', { referencedUnityAssetIds: [privateU] })
+		expect(creator.ids).toEqual([privateU])
+		// Anyone may re-save it inside an invention that already carries it.
+		const nested = await save('7373', {
+			referencedUnityAssetIds: [privateU],
+			referencedInventions: [creator.id],
+		})
+		expect(nested.ids).toEqual([privateU])
 	})
 
 	test('GET /api/inventions/v1/version serves the version; unknown versions 404', async () => {

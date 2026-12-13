@@ -12,6 +12,7 @@ import {
 	inventionTagRejection,
 	MAX_BULK_OUTFIT_ACCOUNTS,
 	setOutfit,
+	unclaimedObjectScriptIds,
 	writeAuditLog,
 } from '@repo/domain'
 import { SNIFFED_IMAGE_FORMATS, sniffImage } from '@repo/hono-helpers'
@@ -364,6 +365,46 @@ async function createInventionFromBody(
 		tagResult: INVENTION_TAG_RESULT.success,
 	}
 
+	// A scripted Studio export spreads its scripts to every room the invention spawns in, so
+	// the saver must have a claim to it (see `unclaimedObjectScriptIds`). A forged id, for
+	// example one from a private room's bundle, is dropped rather than failing the save.
+	const referencedInventions = list(body.referencedInventions, isNumber)
+	let referencedUnityAssetIds = list(body.referencedUnityAssetIds, isString)
+	if (referencedUnityAssetIds?.length) {
+		const inherited: string[] = []
+		const parents = (referencedInventions ?? []).filter(Number.isSafeInteger).slice(0, 200)
+		if (parents.length) {
+			const { results } = await c.env.DB.prepare(
+				`SELECT json_extract(data,'$.ReferencedUnityAssetIds') AS ids FROM invention WHERE id IN (${parents.map(() => '?').join(',')})`
+			)
+				.bind(...parents)
+				.all<{ ids: string | null }>()
+			for (const row of results) {
+				try {
+					const ids: unknown = row.ids ? JSON.parse(row.ids) : []
+					if (Array.isArray(ids)) inherited.push(...ids.filter(isString))
+				} catch {
+					// A malformed record lends nothing.
+				}
+			}
+		}
+		const unclaimed = await unclaimedObjectScriptIds(
+			c.env.DB,
+			creatorPlayerId,
+			referencedUnityAssetIds,
+			inherited
+		)
+		if (unclaimed.size) {
+			console.warn('invention save dropped unclaimed scripted exports', {
+				creatorPlayerId,
+				dropped: [...unclaimed],
+			})
+			referencedUnityAssetIds = referencedUnityAssetIds.filter(
+				(id) => !unclaimed.has(id.toLowerCase())
+			)
+		}
+	}
+
 	const invention = await createInvention(c.env.DB, c.env.CDN_ASSETS, {
 		creatorPlayerId,
 		inventionDataFilename,
@@ -376,10 +417,10 @@ async function createInventionFromBody(
 		cloudVariablesCost: num(body.cloudVariablesCost),
 		aiCost: num(body.aiCost),
 		creationRoomId: num(body.creationRoomId),
-		referencedInventions: list(body.referencedInventions, isNumber),
+		referencedInventions,
 		ugcVersion: num(body.ugcVersion),
 		hasBetaContent: bool(body.hasBetaContent),
-		referencedUnityAssetIds: list(body.referencedUnityAssetIds, isString),
+		referencedUnityAssetIds,
 		longDescription: str(body.longDescription),
 		displayMetadataJson: str(body.displayMetadataJson),
 		convertedFromInventionId: num(body.convertedFromInventionId),

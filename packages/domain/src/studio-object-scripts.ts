@@ -100,6 +100,7 @@ export async function objectScriptRooms(
  *     on it, has an invite to it, or is in it now (live presence); or
  *   - one of the inventions the save references already carries it.
  * Ids without object scripts are never refused here: bundles stay as public as before.
+ * Returns lowercase ids.
  */
 export async function unclaimedObjectScriptIds(
 	db: D1Database,
@@ -107,10 +108,13 @@ export async function unclaimedObjectScriptIds(
 	ids: string[],
 	referencedInventionAssetIds: Iterable<string> = []
 ): Promise<Set<string>> {
-	const rooms = await objectScriptRooms(db, [...new Set(ids)].slice(0, 500))
+	const rooms = await objectScriptRooms(
+		db,
+		[...new Set(ids.map((id) => id.toLowerCase()))].slice(0, 500)
+	)
 	const unclaimed = new Set<string>()
 	if (!rooms.size) return unclaimed
-	const inherited = new Set(referencedInventionAssetIds)
+	const inherited = new Set([...referencedInventionAssetIds].map((id) => id.toLowerCase()))
 	const verdicts = new Map<number, boolean>()
 	let presenceRoom: number | null | undefined
 	for (const [id, roomId] of rooms) {
