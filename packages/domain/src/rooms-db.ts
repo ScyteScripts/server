@@ -3228,9 +3228,16 @@ export async function carrySubRoomSaveScripts(
 		.run()
 }
 
-/** Serialize a save for storage — the id columns own those two fields, not the blob. */
+/**
+ * Serialize a save for storage — the id columns own those two fields, not the blob. The
+ * {@link SAVE_SERVER_ONLY_KEYS} are dropped too, whatever the caller built the save from:
+ * only the `studio` worker's build finish sets them, and {@link carrySubRoomSaveScripts}
+ * copies them row to row in SQL, so no save assembled from a request can name its own
+ * scripts document.
+ */
 const serializeSubRoomSave = (save: SubRoomDataSave): string => {
 	const { SubRoomDataSaveId: _id, SubRoomId: _sub, ...rest } = save
+	for (const key of SAVE_SERVER_ONLY_KEYS) delete (rest as Record<string, unknown>)[key]
 	return JSON.stringify(rest)
 }
 
