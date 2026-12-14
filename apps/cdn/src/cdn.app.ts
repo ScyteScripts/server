@@ -116,6 +116,17 @@ const CACHE_CONTROL = `public, max-age=${86400 * 30}`
 const CONFIG_NAME = /^[A-Za-z0-9._-]+$/
 
 /**
+ * Whether a `roomunityasset/` name is under a cloud build's own folder
+ * (`studio-builds/<id>/…`) other than its `server-data.json`: the folder holds published and
+ * staged script source, which only the `rooms` worker serves, behind a token.
+ */
+function isStudioBuildScriptKey(name: string): boolean {
+	const lower = name.toLowerCase().replace(/\/+/g, '/')
+	if (!lower.startsWith('studio-builds/')) return false
+	return !/^studio-builds\/[0-9]+\/server-data\.json$/.test(lower)
+}
+
+/**
  * Serve a file from `static/config/` through the ASSETS binding, by its own filename —
  * whatever is in that directory, not just the JSON (a config may be an opaque binary blob
  * named by GUID). `null` when nothing is published under that name.
@@ -407,6 +418,11 @@ const app = new Hono<App>()
 		async (c) => {
 			const name = c.req.param('filename')
 			if (name.includes('..')) return c.body(null, 400)
+			// Script source a cloud build published (the room document, its staged copies and
+			// per-export documents) is served only by `rooms`, which checks the caller's token
+			// and the author's `scripting` access at every read. Build ids are sequential, so
+			// serving these here would hand every script to anyone who counts.
+			if (isStudioBuildScriptKey(name)) return c.notFound()
 			return serveAsset(c, `roomunityasset/${name}`)
 		}
 	)

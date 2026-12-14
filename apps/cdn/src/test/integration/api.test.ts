@@ -502,3 +502,27 @@ test('Studio authoring source manifests and source files remain distinct from ba
 		404
 	)
 })
+
+test('cloud build script source is never served from the public CDN', async () => {
+	const doc = '{"version":1,"scripts":[{"path":"A","source":"secret()"}]}'
+	const keys = [
+		'studio-builds/41/scripts.json',
+		'studio-builds/41/scripts.lease-token.json',
+		'studio-builds/41/objects/11111111-1111-4111-8111-111111111111.json',
+	]
+	for (const key of keys) await env.CDN_ASSETS.put(`roomunityasset/${key}`, doc)
+	await env.CDN_ASSETS.put('roomunityasset/studio-builds/41/server-data.json', '{"Exports":[]}')
+	for (const key of [
+		...keys,
+		'Studio-Builds/41/scripts.json',
+		'studio-builds//41/scripts.json',
+	]) {
+		const response = await exports.default.fetch(`${ORIGIN}/roomunityasset/${key}`)
+		expect(response.status, key).toBe(404)
+		expect(await response.text(), key).not.toContain('secret()')
+	}
+	const serverData = await exports.default.fetch(
+		`${ORIGIN}/roomunityasset/studio-builds/41/server-data.json`
+	)
+	expect(serverData.status).toBe(200)
+})
