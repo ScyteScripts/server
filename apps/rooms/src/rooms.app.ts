@@ -52,7 +52,16 @@ import {
 	OBJECT_SCRIPTS_BULK_MAX_IDS,
 	OBJECT_SCRIPTS_KEY,
 	objectScriptMayWriteRoom,
+	objectScriptServable,
 	servableObjectScripts,
+	servableRoomScripts,
+	setObjectScriptDisabled,
+	checkReservedScriptData,
+	countAccountScriptData,
+	scriptDataKeyExists,
+	SCRIPT_DATA_MAX_ACCOUNT_KEYS,
+	SCRIPT_DATA_RESERVED_PREFIX,
+	takeRateLimit,
 	getRoomByName,
 	getRoomExperience,
 	getRoomsByCreator,
@@ -662,9 +671,6 @@ async function canSeeRoom(c: Context<App>, room: Room): Promise<boolean> {
 	return hasFriendInRoom(c.env.DB, accountId, roomId)
 }
 
-/** The R2 key shape the `studio` worker writes for a cloud build's object scripts. */
-const SCRIPTS_KEY = /^roomunityasset\/studio-builds\/[0-9]+\/scripts\.json$/
-
 interface ObjectScript {
 	path: string
 	source: string
@@ -673,9 +679,10 @@ interface ObjectScript {
 /**
  * Object scripts of a room's subrooms, by subroom id, read from each CURRENT save's
  * `RecFlareScripts` key (server-only; parsed saves drop it). Null when the room does not
- * exist. Subrooms without scripts are left out. Readable without auth for any
- * accessibility, like the room's bundles on the CDN: the native client patch fetches them
- * while the room loads and carries no account token. Scripts ship to every player anyway.
+ * exist. Subrooms without scripts are left out, and so is every document whose cloud build
+ * was started by an account that no longer holds the `scripting` access bit
+ * (`servableRoomScripts`, checked at every read). The routes serving this require a game
+ * login: scripts are source code, and the patch sends its token.
  */
 async function roomScripts(
 	c: Context<App>,
@@ -686,18 +693,10 @@ async function roomScripts(
 	if (!room) return null
 	const scripts = new Map<number, ObjectScript[]>()
 	if ((room as Record<string, unknown>).RecFlareScriptsDisabled === true) return { room, scripts }
-	const { results } = await c.env.DB.prepare(
-		`SELECT s.sub_room_id AS id, json_extract(sv.data, '$.RecFlareScripts') AS k
-		 FROM subroom s JOIN subroom_save sv
-		 ON sv.sub_room_data_save_id = s.current_save_id AND sv.sub_room_id = s.sub_room_id
-		 WHERE s.room_id = ?1 AND (?2 IS NULL OR s.sub_room_id = ?2)
-		 AND json_type(sv.data, '$.RecFlareScripts') = 'text'
-		 ORDER BY s.sub_room_id`
+	const results = (await servableRoomScripts(c.env.DB, roomId, subRoomId ?? null)).map(
+		(row) => ({ id: row.subRoomId, k: row.key })
 	)
-		.bind(roomId, subRoomId ?? null)
-		.all<{ id: number; k: string }>()
 	for (const row of results) {
-		if (!SCRIPTS_KEY.test(row.k)) continue
 		const object = await c.env.CDN_ASSETS.get(row.k)
 		if (!object) continue
 		try {
@@ -798,7 +797,73 @@ function optionalRoomId(value: unknown): number | null {
  * switch), never in content: one `u` is one build. Five minutes bounds how long a
  * revocation can lag behind in a shared cache; the client also keeps them per session.
  */
-const OBJECT_SCRIPTS_CACHE = 'public, max-age=300'
+const OBJECT_SCRIPTS_CACHE = 'private, max-age=300'
+
+/**
+ * Per-window caps on the scripting routes, per caller (and per room for script-data writes).
+ * Generous for the patch, which caches documents per session, coalesces storage writes and
+ * sends at most ten storage requests a second, but they turn a scraper or a spam loop with
+ * one valid token into a trickle.
+ */
+const SCRIPT_RATE_WINDOW_SECONDS = 60
+const SCRIPT_RATE_LIMITS = {
+	/** `GET /rooms/:id/scripts` and the one-subroom form, per account. */
+	document: 60,
+	/** `POST /unity_assets/scripts/bulk` and `GET /unity_assets/:id/scripts`, per account. */
+	assets: 120,
+	/** Script-data reads, per account. */
+	dataRead: 240,
+	/** Script-data writes and deletes, per account. */
+	dataWrite: 120,
+	/** Script-data writes and deletes into one room, from everyone together. */
+	dataWriteRoom: 1200,
+} as const
+
+/**
+ * Count one hit against `bucket` and answer the 429 that refuses it when over `limit`, or
+ * null to go on. A rate-limit store that fails lets the request through: the caps are abuse
+ * damping, not authorization.
+ */
+async function scriptRateLimited(
+	c: Context<App>,
+	bucket: string,
+	limit: number
+): Promise<Response | null> {
+	try {
+		const taken = await takeRateLimit(
+			c.env.DB,
+			`rf-scripts:${bucket}`,
+			limit,
+			SCRIPT_RATE_WINDOW_SECONDS
+		)
+		if (taken.allowed) return null
+		c.header('Retry-After', String(taken.retryAfter))
+		return c.json({ error: 'rate_limited', message: 'Too many requests; slow down.' }, 429)
+	} catch (err) {
+		logger.warn('script rate limit unavailable', {
+			bucket,
+			error: err instanceof Error ? err.message : String(err),
+		})
+		return null
+	}
+}
+
+/**
+ * The account behind a request for script source, or the 401/429 that refuses it. Script
+ * source is served only to a valid game login (the patch sends the RecNet token as
+ * `Authorization: Bearer <token>`), at most `limit` requests a minute per account.
+ */
+async function scriptSourceCaller(
+	c: Context<App>,
+	bucket: 'document' | 'assets'
+): Promise<Response | number> {
+	const accountId = await authedAccountId(c)
+	if (accountId === null) return unauthorized(c)
+	return (
+		(await scriptRateLimited(c, `${bucket}:${accountId}`, SCRIPT_RATE_LIMITS[bucket])) ??
+		accountId
+	)
+}
 
 /**
  * Read a request body of at most `maxBytes`. Null when it is larger, by its declared
@@ -836,10 +901,20 @@ const PLAYERDATA_MAX_BYTES = 1024 * 1024
 /** Its request body may be larger: a urlencoded form spends up to three bytes per character. */
 const PLAYERDATA_MAX_BODY_BYTES = PLAYERDATA_MAX_BYTES * 3 + 64 * 1024
 
+/** 403 `reserved_key`: an `rf.` key a script, or the player scope, may not write. */
+function reservedKey(c: Context<App>) {
+	return scriptDataError(
+		c,
+		403,
+		'reserved_key',
+		'Keys starting with rf. belong to the script runtime.'
+	)
+}
+
 /** The JSON error body of the script-data routes: a stable `error` code and a sentence. */
 function scriptDataError(
 	c: Context<App>,
-	status: 400 | 403 | 404 | 409 | 413,
+	status: 400 | 403 | 404 | 409 | 413 | 429,
 	error: string,
 	message: string,
 	extra: Record<string, unknown> = {}
@@ -851,17 +926,33 @@ function scriptDataError(
  * Who a script-data request acts for, or the response that refuses it.
  *
  * Every route needs a valid account token (401) and a room the caller can see (404, the
- * same rule as `GET /rooms/:id`). The `me` scope is the caller's own data. The `room` scope
- * is shared: anyone who sees the room reads it, and only the room's managers
- * (`canManageRoom`) and staff write it (403). A room with `RecFlareScriptsDisabled: true`
- * refuses every write (403); `disabled` tells a read to answer empty.
+ * same rule as `GET /rooms/:id`), within the per-account (and, for writes, per-room) rate
+ * caps (429). The `me` scope is the caller's own data. The `room` scope is shared: anyone
+ * who sees the room reads it, and only the room's managers (`canManageRoom`) and staff write
+ * it (403). `disabled` tells a read to answer empty.
+ *
+ * A write (or delete) is refused (403) unless scripts could be running there right now:
+ *   - `scripts_disabled`: the room sets `RecFlareScriptsDisabled: true`;
+ *   - `no_scripts`: without `X-RecFlare-Script-Origin`, no subroom's current save has a room
+ *     scripts document whose author still holds the `scripting` bit (staff are exempt);
+ *   - `origin_forbidden`: the named export has no servable object scripts (killed, or its
+ *     author lost the bit), or, for the room scope, was not built in this room.
+ * The origin header is the patch's own claim, so it is a speed bump against a script from
+ * an invention writing with its host's token, not a security boundary: a client that leaves
+ * it out is held to the room-document rule instead. Authority comes from the token alone.
  */
 async function scriptDataTarget(
 	c: Context<App>,
 	write: boolean
-): Promise<Response | { roomId: number; owner: number; disabled: boolean }> {
+): Promise<Response | { roomId: number; owner: number; disabled: boolean; accountId: number }> {
 	const accountId = await authedAccountId(c)
 	if (accountId === null) return unauthorized(c)
+	const limited = await scriptRateLimited(
+		c,
+		`${write ? 'data-write' : 'data-read'}:${accountId}`,
+		write ? SCRIPT_RATE_LIMITS.dataWrite : SCRIPT_RATE_LIMITS.dataRead
+	)
+	if (limited) return limited
 	const roomId = Number.parseInt(c.req.param('roomId') ?? '', 10)
 	const room = await getRoomById(c.env.DB, roomId)
 	if (!room || !(await canSeeRoom(c, room)))
@@ -871,7 +962,8 @@ async function scriptDataTarget(
 	if (write) {
 		if (disabled)
 			return scriptDataError(c, 403, 'scripts_disabled', 'Scripts are switched off for this room.')
-		if (shared && !canManageRoom(room, accountId) && !(await isStaff(c)))
+		const staff = await isStaff(c)
+		if (shared && !canManageRoom(room, accountId) && !staff)
 			return scriptDataError(
 				c,
 				403,
@@ -883,17 +975,32 @@ async function scriptDataTarget(
 		// runs with the token of whoever's client it is on, the room owner's included, so it
 		// may write the shared scope only if this room built it.
 		const origin = c.req.header('X-RecFlare-Script-Origin')?.trim().toLowerCase()
-		if (shared && origin) {
-			if (!OBJECT_SCRIPT_ASSET_ID.test(origin) || !(await objectScriptMayWriteRoom(c.env.DB, origin, roomId)))
+		// `rf.` keys belong to the patch's runtime, which never sends a script origin.
+		if (origin && (c.req.param('key') ?? '').startsWith(SCRIPT_DATA_RESERVED_PREFIX))
+			return reservedKey(c)
+		if (origin) {
+			if (
+				!OBJECT_SCRIPT_ASSET_ID.test(origin) ||
+				!(await objectScriptServable(c.env.DB, origin)) ||
+				(shared && !(await objectScriptMayWriteRoom(c.env.DB, origin, roomId)))
+			)
 				return scriptDataError(
 					c,
 					403,
 					'origin_forbidden',
 					'A script from another room or an invention may not write this room’s data.'
 				)
+		} else if (!staff && !(await servableRoomScripts(c.env.DB, roomId)).length) {
+			return scriptDataError(c, 403, 'no_scripts', 'This room runs no scripts that may save data.')
 		}
+		const roomLimited = await scriptRateLimited(
+			c,
+			`data-write-room:${roomId}`,
+			SCRIPT_RATE_LIMITS.dataWriteRoom
+		)
+		if (roomLimited) return roomLimited
 	}
-	return { roomId, owner: shared ? ROOM_SCOPE : accountId, disabled }
+	return { roomId, owner: shared ? ROOM_SCOPE : accountId, disabled, accountId }
 }
 
 /**
@@ -6052,9 +6159,10 @@ const app = new Hono<App>()
 		}
 	)
 
-	// Object scripts a Studio cloud build attached to each subroom's CURRENT save. Public
-	// like the room itself: an unpublished room is a 404 to anyone `GET /rooms/:id` would
-	// refuse. `RecFlareScriptsDisabled: true` on the room's data switches them all off.
+	// Object scripts a Studio cloud build attached to each subroom's CURRENT save. Script
+	// source: a game login is required (401) and rate-capped (429), and an unpublished room
+	// is a 404 to anyone `GET /rooms/:id` would refuse. `RecFlareScriptsDisabled: true` on
+	// the room's data switches them all off; so does the author losing `scripting` access.
 	.get(
 		'/rooms/:roomId{[0-9]+}/scripts',
 		describeRoute({
@@ -6063,19 +6171,25 @@ const app = new Hono<App>()
 			description: [
 				'`{ version: 1, subrooms: [{ subRoomId, scripts: [{ path, source }] }] }` for each',
 				'subroom whose current save has a Studio cloud build with scripts. `subrooms` is',
-				'empty when none do, or when the room sets `RecFlareScriptsDisabled: true`.',
-				'Visibility follows `GET /rooms/:id`.',
+				'empty when none do, when the room sets `RecFlareScriptsDisabled: true`, or when',
+				'the account that built them no longer has custom scripting access. Requires a',
+				'game login. Visibility follows `GET /rooms/:id`.',
 			].join(' '),
+			security: AUTHED,
 			parameters: [roomIdParam],
 			responses: {
 				200: { description: 'The room’s object scripts' },
+				401: UNAUTHORIZED_RESPONSE,
 				404: { description: 'No such room' },
+				429: { description: '`rate_limited`' },
 			},
 		}),
 		async (c) => {
+			const caller = await scriptSourceCaller(c, 'document')
+			if (caller instanceof Response) return caller
 			const found = await roomScripts(c, Number.parseInt(c.req.param('roomId'), 10))
-			if (!found) return c.notFound()
-			c.header('Cache-Control', 'no-cache')
+			if (!found || !(await canSeeRoom(c, found.room))) return c.notFound()
+			c.header('Cache-Control', 'private, no-cache')
 			return c.json({
 				version: 1,
 				subrooms: [...found.scripts].map(([subRoomId, scripts]) => ({ subRoomId, scripts })),
@@ -6089,26 +6203,34 @@ const app = new Hono<App>()
 			summary: 'Object scripts for one subroom',
 			description: [
 				'`{ version: 1, scripts: [{ path, source }] }` from the subroom’s current save; an',
-				'empty list when it has none or the room sets `RecFlareScriptsDisabled: true`.',
+				'empty list when it has none, the room sets `RecFlareScriptsDisabled: true`, or',
+				'their author no longer has custom scripting access. Requires a game login.',
 				'Visibility follows `GET /rooms/:id`.',
 			].join(' '),
+			security: AUTHED,
 			parameters: [roomIdParam, subRoomIdParam],
 			responses: {
 				200: { description: 'The subroom’s object scripts' },
+				401: UNAUTHORIZED_RESPONSE,
 				404: { description: 'No such room or subroom' },
+				429: { description: '`rate_limited`' },
 			},
 		}),
 		async (c) => {
+			const caller = await scriptSourceCaller(c, 'document')
+			if (caller instanceof Response) return caller
 			const subRoomId = Number.parseInt(c.req.param('subRoomId'), 10)
 			const found = await roomScripts(c, Number.parseInt(c.req.param('roomId'), 10), subRoomId)
-			if (!found || !findSubRoom(found.room, subRoomId)) return c.notFound()
-			c.header('Cache-Control', 'no-cache')
+			if (!found || !findSubRoom(found.room, subRoomId) || !(await canSeeRoom(c, found.room)))
+				return c.notFound()
+			c.header('Cache-Control', 'private, no-cache')
 			return c.json({ version: 1, scripts: found.scripts.get(subRoomId) ?? [] })
 		}
 	)
 
 	// Object scripts by Studio export bundle id, for objects that load outside the room load
-	// (inventions, other rooms, extra copies). Public like the bundles themselves.
+	// (inventions, other rooms, extra copies). Script source: a game login is required (401)
+	// and rate-capped (429).
 	.post(
 		'/unity_assets/scripts/bulk',
 		describeRoute({
@@ -6122,14 +6244,19 @@ const app = new Hono<App>()
 				'no scripts, its author no longer has custom scripting access, or staff switched it',
 				'off. Ids past the 1 MiB budget come back in `more`. When `roomId` (the room the',
 				'objects spawn in) sets `RecFlareScriptsDisabled: true`, `assets` is empty and',
-				'`disabled` is true.',
+				'`disabled` is true. Requires a game login.',
 			].join(' '),
+			security: AUTHED,
 			responses: {
 				200: { description: 'The scripts of each servable id' },
 				400: { description: 'Not JSON, `ids` not a list, or too many ids' },
+				401: UNAUTHORIZED_RESPONSE,
+				429: { description: '`rate_limited`' },
 			},
 		}),
 		async (c) => {
+			const caller = await scriptSourceCaller(c, 'assets')
+			if (caller instanceof Response) return caller
 			const raw = await readBodyCapped(c.req.raw, 16 * 1024)
 			if (!raw) return c.json({ error: 'too_large' }, 413)
 			let body: { ids?: unknown; roomId?: unknown }
@@ -6162,10 +6289,18 @@ const app = new Hono<App>()
 				'`{ version: 1, disabled, scripts: [{ path, source }] }` for one export bundle id,',
 				'under the same rules as `POST /unity_assets/scripts/bulk`; `?roomId=` applies that',
 				'room’s `RecFlareScriptsDisabled`. An empty list when nothing is servable.',
+				'Requires a game login.',
 			].join(' '),
-			responses: { 200: { description: 'The export’s scripts' } },
+			security: AUTHED,
+			responses: {
+				200: { description: 'The export’s scripts' },
+				401: UNAUTHORIZED_RESPONSE,
+				429: { description: '`rate_limited`' },
+			},
 		}),
 		async (c) => {
+			const caller = await scriptSourceCaller(c, 'assets')
+			if (caller instanceof Response) return caller
 			const id = c.req.param('unityAssetId').trim().toLowerCase()
 			const found = OBJECT_SCRIPT_ASSET_ID.test(id)
 				? await objectScriptsByAsset(c, [id], optionalRoomId(c.req.query('roomId')))
@@ -6176,6 +6311,95 @@ const app = new Hono<App>()
 				disabled: found?.disabled ?? false,
 				scripts: found?.assets[0]?.scripts ?? [],
 			})
+		}
+	)
+
+	// Staff kill switches. Room owners cannot reach either: an owner who could clear the room
+	// switch could undo a staff takedown, and the export switch outlives any one room.
+	.put(
+		'/rooms/:roomId{[0-9]+}/scripts/disabled',
+		describeRoute({
+			tags: ['Rooms'],
+			summary: 'Switch a room’s scripts off or back on (staff)',
+			description: [
+				'JSON body `{ disabled: boolean }`. Sets `RecFlareScriptsDisabled` on the room: while',
+				'true, no room script or object script is served for it and every script-data write',
+				'is refused. Staff (`ROOMS_MODERATE`) only; audited. Answers `{ disabled }`.',
+			].join(' '),
+			security: AUTHED,
+			parameters: [roomIdParam],
+			responses: {
+				200: { description: '`{ disabled }`' },
+				400: { description: 'Body is not `{ disabled: boolean }`' },
+				401: UNAUTHORIZED_RESPONSE,
+				403: { description: 'Not staff' },
+				404: { description: 'No such room' },
+			},
+		}),
+		async (c) => {
+			const accountId = await authedAccountId(c)
+			if (accountId === null) return unauthorized(c)
+			if (!(await isStaff(c))) return c.body(null, 403)
+			const body = (await c.req.json().catch(() => null)) as { disabled?: unknown } | null
+			if (!body || typeof body.disabled !== 'boolean') return c.json({ error: 'bad_request' }, 400)
+			const roomId = Number.parseInt(c.req.param('roomId'), 10)
+			const room = await getRoomById(c.env.DB, roomId)
+			if (!room) return c.notFound()
+			await c.env.DB.prepare(
+				body.disabled
+					? "UPDATE room SET data = json_set(data, '$.RecFlareScriptsDisabled', json('true')) WHERE room_id = ?1"
+					: "UPDATE room SET data = json_remove(data, '$.RecFlareScriptsDisabled') WHERE room_id = ?1"
+			)
+				.bind(roomId)
+				.run()
+			await auditStaffRoomEdit(c, accountId, 'room_scripts_disabled', room, {
+				disabled: body.disabled,
+			})
+			return c.json({ disabled: body.disabled })
+		}
+	)
+	.put(
+		'/unity_assets/:unityAssetId/scripts/disabled',
+		describeRoute({
+			tags: ['Subrooms'],
+			summary: 'Switch one export’s object scripts off or back on (staff)',
+			description: [
+				'JSON body `{ disabled: boolean }`. While true, the export’s object scripts are not',
+				'served anywhere and it may not be named as a script-data origin. Staff',
+				'(`ROOMS_MODERATE`) only; audited. Answers `{ disabled }`; 404 when the export has',
+				'no object scripts.',
+			].join(' '),
+			security: AUTHED,
+			responses: {
+				200: { description: '`{ disabled }`' },
+				400: { description: 'Bad id, or body is not `{ disabled: boolean }`' },
+				401: UNAUTHORIZED_RESPONSE,
+				403: { description: 'Not staff' },
+				404: { description: 'No object scripts under that id' },
+			},
+		}),
+		async (c) => {
+			const accountId = await authedAccountId(c)
+			if (accountId === null) return unauthorized(c)
+			if (!(await isStaff(c))) return c.body(null, 403)
+			const id = c.req.param('unityAssetId').trim().toLowerCase()
+			const body = (await c.req.json().catch(() => null)) as { disabled?: unknown } | null
+			if (!OBJECT_SCRIPT_ASSET_ID.test(id) || !body || typeof body.disabled !== 'boolean')
+				return c.json({ error: 'bad_request' }, 400)
+			if (!(await setObjectScriptDisabled(c.env.DB, id, body.disabled))) return c.notFound()
+			try {
+				await writeAuditLog(c.env.DB, {
+					playerId: accountId,
+					action: 'object_scripts_disabled',
+					data: { unityAssetId: id, disabled: body.disabled },
+				})
+			} catch (err) {
+				logger.error('could not write an audit log row', {
+					action: 'object_scripts_disabled',
+					error: err instanceof Error ? err.message : String(err),
+				})
+			}
+			return c.json({ disabled: body.disabled })
 		}
 	)
 
@@ -6234,7 +6458,11 @@ const app = new Hono<App>()
 					description: '`invalid_key`, `invalid_json`, `invalid_if_match` or `too_many_keys`',
 				},
 				401: UNAUTHORIZED_RESPONSE,
-				403: { description: '`forbidden` (room scope, not a manager) or `scripts_disabled`' },
+				403: {
+					description:
+						'`forbidden` (room scope, not a manager), `scripts_disabled`, `no_scripts`, `origin_forbidden` or `reserved_key`',
+				},
+				429: { description: '`rate_limited`' },
 				404: { description: 'No such room, or not one the caller can see' },
 				409: { description: '`version_mismatch`, with the current `version` and `value`' },
 				413: { description: '`value_too_large`' },
@@ -6275,6 +6503,30 @@ const app = new Hono<App>()
 				return scriptDataError(c, 400, 'invalid_json', 'The request body must be one JSON value.')
 			if (new TextEncoder().encode(value).byteLength > SCRIPT_DATA_MAX_VALUE_BYTES)
 				return tooLarge()
+			const reserved = checkReservedScriptData(
+				key,
+				target.owner === ROOM_SCOPE,
+				JSON.parse(value) as unknown
+			)
+			if (reserved === 'invalid')
+				return scriptDataError(
+					c,
+					400,
+					'invalid_value',
+					'That value is not the shape the script runtime stores under this key.'
+				)
+			if (reserved === 'reserved') return reservedKey(c)
+			if (
+				target.owner !== ROOM_SCOPE &&
+				!(await scriptDataKeyExists(c.env.DB, target.roomId, target.owner, key)) &&
+				(await countAccountScriptData(c.env.DB, target.owner)) >= SCRIPT_DATA_MAX_ACCOUNT_KEYS
+			)
+				return scriptDataError(
+					c,
+					400,
+					'too_many_keys',
+					`A player holds at most ${SCRIPT_DATA_MAX_ACCOUNT_KEYS} keys across all rooms.`
+				)
 
 			const result = await putScriptData(
 				c.env.DB,
@@ -6316,7 +6568,11 @@ const app = new Hono<App>()
 				200: { description: '`{ deleted }`' },
 				400: { description: '`invalid_key`' },
 				401: UNAUTHORIZED_RESPONSE,
-				403: { description: '`forbidden` (room scope, not a manager) or `scripts_disabled`' },
+				403: {
+					description:
+						'`forbidden` (room scope, not a manager), `scripts_disabled`, `no_scripts`, `origin_forbidden` or `reserved_key`',
+				},
+				429: { description: '`rate_limited`' },
 				404: { description: 'No such room, or not one the caller can see' },
 			},
 		}),

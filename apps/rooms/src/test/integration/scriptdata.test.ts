@@ -2,22 +2,26 @@ import { adminSecretsStore, env, SELF } from 'cloudflare:test'
 import { beforeAll, describe, expect, it } from 'vitest'
 
 import {
+	AVATAR_STUDIO_SCHEMA,
 	cloneRoom,
 	cloneSubRoom,
 	CURATED_LIST_SCHEMA_DDL,
 	deleteRoom,
 	PRESENCE_SCHEMA_DDL,
+	RATE_LIMIT_SCHEMA_DDL,
 	RELATIONSHIP_SCHEMA_DDL,
 	Role,
 	ROOM_INSTANCE_SCHEMA_DDL,
 	ROOM_INVITE_SCHEMA_DDL,
 	ROOM_SCHEMA_DDL,
+	SCRIPT_DATA_MAX_ACCOUNT_KEYS,
 	SCRIPT_DATA_MAX_PLAYER_KEYS,
 	SCRIPT_DATA_MAX_ROOM_KEYS,
 	SCRIPT_DATA_MAX_VALUE_BYTES,
 	seedRoomWithSubRooms,
 	setSubRoomSaveUnityAssetId,
 	STUDIO_CLOUD_BUILD_SCHEMA_DDL,
+	STUDIO_OBJECT_SCRIPT_SCHEMA_DDL,
 	SUBROOM_SCHEMA_DDL,
 	UNITY_ASSET_SCHEMA_DDL,
 } from '@repo/domain'
@@ -86,7 +90,13 @@ const save = (extra: Record<string, unknown> = {}) => ({
 	...extra,
 })
 
-async function seedRoom(RoomId: number, Accessibility: number): Promise<void> {
+// The cloud build whose room scripts every scripted test room runs.
+const BUILD = '7000'
+const BUILD_KEY = `roomunityasset/studio-builds/${BUILD}/scripts.json`
+// A public room whose saves carry no scripts.
+const UNSCRIPTED = 7004
+
+async function seedRoom(RoomId: number, Accessibility: number, scripted = true): Promise<void> {
 	await seedRoomWithSubRooms(env.DB, {
 		RoomId,
 		Name: `ScriptData${RoomId}`,
@@ -108,6 +118,13 @@ async function seedRoom(RoomId: number, Accessibility: number): Promise<void> {
 			},
 		],
 	})
+	// Only the cloud build finish sets the key; a seeded save cannot carry it.
+	if (scripted)
+		await env.DB.prepare(
+			"UPDATE subroom_save SET data = json_set(data, '$.RecFlareScripts', ?2) WHERE sub_room_id = ?1"
+		)
+			.bind(RoomId * 10 + 1, BUILD_KEY)
+			.run()
 }
 
 beforeAll(async () => {
@@ -125,12 +142,33 @@ beforeAll(async () => {
 		// Owned by `api`; every room read joins them in.
 		CUSTOM_AVATAR_ITEM_SCHEMA_DDL,
 		INVENTION_SCHEMA_DDL,
+		AVATAR_STUDIO_SCHEMA,
+		RATE_LIMIT_SCHEMA_DDL,
+		STUDIO_OBJECT_SCRIPT_SCHEMA_DDL,
 	]) {
 		for (const stmt of ddl) await env.DB.prepare(stmt).run()
 	}
+	// Build 7000 (room scripts) was started by the owner, who holds the `scripting` bit.
+	await env.DB.prepare("INSERT INTO avatar_studio_access VALUES (?1, 16, 'now', 'now')")
+		.bind(OWNER)
+		.run()
+	for (const build of [BUILD, '77'])
+		await env.DB.prepare(
+			`INSERT INTO studio_cloud_build
+			 (cloud_build_id, room_id, sub_room_id, sub_room_data_save_id, unity_asset_id,
+			  created_by_account_id, started_at, completed_at, error)
+			 VALUES (?1, ?2, ?3, 0, 'aa000000-0000-4000-8000-000000000000', ?4, 'now', 'now', NULL)`
+		)
+			.bind(build, PUBLIC, PUBLIC * 10 + 1, OWNER)
+			.run()
+	await env.CDN_ASSETS.put(
+		BUILD_KEY,
+		JSON.stringify({ version: 1, scripts: [{ path: 'Root', source: 'rf.log(1)' }] })
+	)
 	await seedRoom(PUBLIC, 1)
 	await seedRoom(SECOND, 1)
 	await seedRoom(PRIVATE, 0)
+	await seedRoom(UNSCRIPTED, 1, false)
 })
 
 type Init = { as?: number; roles?: string[]; ifMatch?: string }
@@ -150,7 +188,10 @@ const get = (path: string, init?: Init) => call('GET', path, init)
 const put = (path: string, value: unknown, init?: Init) =>
 	call('PUT', path, init, JSON.stringify(value))
 const del = (path: string, init?: Init) => call('DELETE', path, init)
-const clear = () => env.DB.prepare('DELETE FROM script_data').run()
+const clear = async () => {
+	await env.DB.prepare('DELETE FROM script_data').run()
+	await env.DB.prepare('DELETE FROM rate_limit').run()
+}
 
 describe('script data', () => {
 	it('refuses every route without an account token', async () => {
@@ -464,6 +505,122 @@ describe('script data', () => {
 	})
 })
 
+describe('script data abuse limits', () => {
+	it('refuses writes where no script of a still-authorized author runs', async () => {
+		await clear()
+		const unscripted = await put(`/rooms/${UNSCRIPTED}/scriptdata/me/k`, 1, { as: PLAYER })
+		expect(unscripted.status).toBe(403)
+		expect(await unscripted.json()).toMatchObject({ error: 'no_scripts' })
+		expect((await del(`/rooms/${UNSCRIPTED}/scriptdata/me/k`, { as: PLAYER })).status).toBe(403)
+		// Reads still answer, empty.
+		expect((await get(`/rooms/${UNSCRIPTED}/scriptdata/me`, { as: PLAYER })).status).toBe(200)
+		// Staff may write anyway, to repair data.
+		expect(
+			(await put(`/rooms/${UNSCRIPTED}/scriptdata/room/k`, 1, { as: OTHER, roles: ['developer'] }))
+				.status
+		).toBe(200)
+
+		// Revoking the build author's `scripting` bit stops every write at the next request.
+		await env.DB.prepare('UPDATE avatar_studio_access SET flags = 0 WHERE account_id = ?1')
+			.bind(OWNER)
+			.run()
+		try {
+			const revoked = await put(`/rooms/${PUBLIC}/scriptdata/me/k`, 1, { as: PLAYER })
+			expect(revoked.status).toBe(403)
+			expect(await revoked.json()).toMatchObject({ error: 'no_scripts' })
+			expect((await put(`/rooms/${PUBLIC}/scriptdata/room/k`, 1, { as: OWNER })).status).toBe(403)
+		} finally {
+			await env.DB.prepare('UPDATE avatar_studio_access SET flags = 16 WHERE account_id = ?1')
+				.bind(OWNER)
+				.run()
+		}
+		expect((await put(`/rooms/${PUBLIC}/scriptdata/me/k`, 1, { as: PLAYER })).status).toBe(200)
+	})
+
+	it('keeps the runtime’s rf. keys to their own shapes and the room scope', async () => {
+		await clear()
+		const room = `/rooms/${PUBLIC}/scriptdata/room`
+		const me = `/rooms/${PUBLIC}/scriptdata/me`
+		for (const policy of ['owners', 'anyone', 'nobody'])
+			expect((await put(`${room}/rf.spawnPolicy`, policy, { as: OWNER })).status).toBe(200)
+		const bad = await put(`${room}/rf.spawnPolicy`, 'everyone', { as: OWNER })
+		expect(bad.status).toBe(400)
+		expect(await bad.json()).toMatchObject({ error: 'invalid_value' })
+		expect(
+			(
+				await put(
+					`${room}/rf.spawned`,
+					{ v: 1, e: [['ab12', 'Library/Lamp', [0, 1, 2], [0, 90, 0]]] },
+					{ as: OWNER }
+				)
+			).status
+		).toBe(200)
+		for (const value of [
+			{ v: 1, e: [{ id: 'x' }] },
+			{ v: 1, e: 'x' },
+			[1],
+			{ v: 1, e: Array.from({ length: 201 }, () => ['ab12', 'T', [0, 0, 0], [0, 0, 0]]) },
+		])
+			expect((await put(`${room}/rf.spawned`, value, { as: OWNER })).status).toBe(400)
+		// Only managers write them, like every room key.
+		expect((await put(`${room}/rf.spawnPolicy`, 'anyone', { as: PLAYER })).status).toBe(403)
+		// Unknown rf. keys and the player scope are refused.
+		const other = await put(`${room}/rf.other`, 1, { as: OWNER })
+		expect(other.status).toBe(403)
+		expect(await other.json()).toMatchObject({ error: 'reserved_key' })
+		expect((await put(`${me}/rf.spawned`, { v: 1, e: [] }, { as: PLAYER })).status).toBe(403)
+		// The runtime never names a script origin, so one that does is a script.
+		const scripted = await SELF.fetch(`${ORIGIN}${room}/rf.spawnPolicy`, {
+			method: 'PUT',
+			headers: {
+				...(await bearer(OWNER)),
+				'Content-Type': 'application/json',
+				'X-RecFlare-Script-Origin': 'aa000000-0000-4000-8000-000000000000',
+			},
+			body: '"anyone"',
+		})
+		expect(scripted.status).toBe(403)
+		expect(await scripted.json()).toMatchObject({ error: 'reserved_key' })
+	})
+
+	it('caps the keys one player holds across every room', async () => {
+		await clear()
+		await env.DB.prepare(
+			`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+			 INSERT INTO script_data (room_id, account_id, key, value, version, updated_at)
+			 SELECT 100000 + i, ?1, 'k', '1', 1, 'now' FROM n`
+		)
+			.bind(PLAYER, SCRIPT_DATA_MAX_ACCOUNT_KEYS)
+			.run()
+		const full = await put(`/rooms/${PUBLIC}/scriptdata/me/new`, 1, { as: PLAYER })
+		expect(full.status).toBe(400)
+		expect(await full.json()).toMatchObject({ error: 'too_many_keys' })
+		// The room scope is the room's, not the writer's.
+		expect((await put(`/rooms/${PUBLIC}/scriptdata/room/new`, 1, { as: OWNER })).status).toBe(200)
+	})
+
+	it('rate-limits each account', async () => {
+		await clear()
+		await env.DB.prepare(
+			'INSERT INTO rate_limit (key, window_started_at, count) VALUES (?1, ?2, 100000), (?3, ?2, 100000)'
+		)
+			.bind(
+				`rf-scripts:data-write:${PLAYER}`,
+				Math.floor(Date.now() / 1000),
+				`rf-scripts:data-read:${PLAYER}`
+			)
+			.run()
+		const write = await put(`/rooms/${PUBLIC}/scriptdata/me/k`, 1, { as: PLAYER })
+		expect(write.status).toBe(429)
+		expect(write.headers.get('Retry-After')).toBeTruthy()
+		expect(await write.json()).toMatchObject({ error: 'rate_limited' })
+		expect((await get(`/rooms/${PUBLIC}/scriptdata/me`, { as: PLAYER })).status).toBe(429)
+		// Another account is unaffected.
+		expect((await put(`/rooms/${PUBLIC}/scriptdata/me/k`, 1, { as: OTHER })).status).toBe(200)
+		await clear()
+	})
+})
+
 describe('playerdata size cap', () => {
 	const putForm = async (roomId: number, data: string, as?: number) =>
 		SELF.fetch(`${ORIGIN}/rooms/${roomId}/playerdata/me`, {
@@ -514,7 +671,11 @@ describe('object scripts follow a copy and not a local build', () => {
 	const scripts = [{ path: 'Root/Button', source: 'rf.log(1)' }]
 	const scriptsOf = async (roomId: number) =>
 		(
-			(await (await SELF.fetch(`${ORIGIN}/rooms/${roomId}/scripts`)).json()) as {
+			(await (
+				await SELF.fetch(`${ORIGIN}/rooms/${roomId}/scripts`, {
+					headers: await bearer(OWNER, ['developer']),
+				})
+			).json()) as {
 				subrooms: Array<{ subRoomId: number; scripts: unknown }>
 			}
 		).subrooms

@@ -39,7 +39,86 @@ export const SCRIPT_DATA_SCHEMA_DDL: string[] = [
 		updated_at TEXT NOT NULL,
 		PRIMARY KEY (room_id, account_id, key)
 	)`,
+	// migrations/0044_script_data_account.sql: the per-account key count.
+	`CREATE INDEX IF NOT EXISTS idx_script_data_account ON script_data (account_id)`,
 ]
+
+/**
+ * Most player-scope keys one account may hold across every room. The per-room cap alone
+ * lets one token fill every scripted room it can see.
+ */
+export const SCRIPT_DATA_MAX_ACCOUNT_KEYS = 1000
+
+/** How many player-scope keys `accountId` holds across all rooms. */
+export async function countAccountScriptData(db: D1Database, accountId: number): Promise<number> {
+	const row = await db
+		.prepare('SELECT COUNT(*) AS n FROM script_data WHERE account_id = ?1')
+		.bind(accountId)
+		.first<{ n: number }>()
+	return row?.n ?? 0
+}
+
+/** Whether one key is stored. */
+export async function scriptDataKeyExists(
+	db: D1Database,
+	roomId: number,
+	accountId: number,
+	key: string
+): Promise<boolean> {
+	return (
+		(await db
+			.prepare('SELECT 1 FROM script_data WHERE room_id = ?1 AND account_id = ?2 AND key = ?3')
+			.bind(roomId, accountId, key)
+			.first()) !== null
+	)
+}
+
+/** Keys starting with this belong to the client patch's script runtime, not to scripts. */
+export const SCRIPT_DATA_RESERVED_PREFIX = 'rf.'
+
+/** Entries the runtime's saved spawn list holds at most (`ScriptSpawn::MaxSaved`). */
+export const SCRIPT_DATA_MAX_SAVED_SPAWNS = 200
+
+/**
+ * Whether a write of `value` (parsed JSON) to `key` in the given scope is acceptable as far
+ * as the runtime's reserved keys go. Only the room scope holds reserved keys, and only the
+ * two the patch writes, each in its own shape:
+ *   - `rf.spawnPolicy`: "owners", "anyone" or "nobody";
+ *   - `rf.spawned`: `{ v: <number>, e: [entry, ...] }` with at most 200 entries, each the
+ *     patch's stored form `["id", "template", [x,y,z], [x,y,z], ...]` (4 to 7 items).
+ * `reserved` for any other `rf.` key (or one in the player scope), `invalid` for a known key
+ * with a value of the wrong shape, `ok` otherwise.
+ */
+export function checkReservedScriptData(
+	key: string,
+	roomScope: boolean,
+	value: unknown
+): 'ok' | 'reserved' | 'invalid' {
+	if (!key.startsWith(SCRIPT_DATA_RESERVED_PREFIX)) return 'ok'
+	if (!roomScope) return 'reserved'
+	if (key === 'rf.spawnPolicy')
+		return value === 'owners' || value === 'anyone' || value === 'nobody' ? 'ok' : 'invalid'
+	if (key === 'rf.spawned') {
+		const doc = value as { v?: unknown; e?: unknown } | null
+		return typeof doc === 'object' &&
+			doc !== null &&
+			!Array.isArray(doc) &&
+			typeof doc.v === 'number' &&
+			Array.isArray(doc.e) &&
+			doc.e.length <= SCRIPT_DATA_MAX_SAVED_SPAWNS &&
+			doc.e.every(
+				(entry) =>
+					Array.isArray(entry) &&
+					entry.length >= 4 &&
+					entry.length <= 7 &&
+					typeof entry[0] === 'string' &&
+					typeof entry[1] === 'string'
+			)
+			? 'ok'
+			: 'invalid'
+	}
+	return 'reserved'
+}
 
 export interface ScriptDataValues {
 	/** Each key's value, parsed. */

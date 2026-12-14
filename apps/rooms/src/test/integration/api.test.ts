@@ -38,6 +38,7 @@ import {
 	setRoomRole,
 	showcaseListKey,
 	STUDIO_CLOUD_BUILD_SCHEMA_DDL,
+	AVATAR_STUDIO_SCHEMA,
 	SUBROOM_SCHEMA_DDL,
 	UNITY_ASSET_SCHEMA_DDL,
 	unityAssetBuildsCache,
@@ -7422,12 +7423,14 @@ describe('rooms endpoints', () => {
 			'PUT /rooms/{roomId}/roles/{accountId}',
 			'PUT /rooms/{roomId}/roles/{accountId}/invite',
 			'PUT /rooms/{roomId}/scriptdata/{scope}/{key}',
+			'PUT /rooms/{roomId}/scripts/disabled',
 			'PUT /rooms/{roomId}/subrooms/{subRoomId}/accessibility',
 			'PUT /rooms/{roomId}/subrooms/{subRoomId}/modify',
 			'PUT /rooms/{roomId}/subrooms/{subRoomId}/permissions',
 			'PUT /rooms/{roomId}/tags',
 			'PUT /rooms/{roomId}/v2/restrictions',
 			'PUT /rooms/{roomId}/warning',
+			'PUT /unity_assets/{unityAssetId}/scripts/disabled',
 		])
 
 		// Every operation carries a summary — a path present but undescribed is not
@@ -7654,13 +7657,32 @@ describe('studio room bundles', () => {
 		const key = 'roomunityasset/studio-builds/123/scripts.json'
 		const scripts = [{ path: 'RFTest', source: 'export default 1' }]
 		await env.CDN_ASSETS.put(key, JSON.stringify({ version: 1, scripts }))
+		// Build 123 was started by account 77, who holds the `scripting` access bit.
+		for (const sql of [...STUDIO_CLOUD_BUILD_SCHEMA_DDL, ...AVATAR_STUDIO_SCHEMA])
+			await env.DB.prepare(sql).run()
+		await env.DB.prepare(
+			`INSERT OR REPLACE INTO studio_cloud_build
+			 (cloud_build_id, room_id, sub_room_id, sub_room_data_save_id, unity_asset_id,
+			  created_by_account_id, started_at, completed_at, error)
+			 VALUES ('123', 9901, 99011, 0, ?1, 77, 'now', 'now', NULL)`
+		)
+			.bind(ASSET)
+			.run()
+		await env.DB.prepare(
+			"INSERT OR REPLACE INTO avatar_studio_access VALUES (77, 16, 'now', 'now')"
+		).run()
 		await env.DB.prepare(
 			"UPDATE subroom_save SET data=json_set(data,'$.ServerData',json('{\"Exports\":[]}'),'$.RecFlareScripts',?1) WHERE sub_room_id=99011"
 		)
 			.bind(key)
 			.run()
-		const get = (path: string, headers: Record<string, string> = {}) =>
+		const player = await bearer('555')
+		const get = (path: string, headers: Record<string, string> = player) =>
 			SELF.fetch(`${ORIGIN}${path}`, { headers })
+
+		// Script source needs a game login.
+		expect((await get('/rooms/9901/scripts', {})).status).toBe(401)
+		expect((await get('/rooms/9901/subrooms/99011/scripts', {})).status).toBe(401)
 
 		expect(await (await get('/rooms/9901/scripts')).json()).toEqual({
 			version: 1,
@@ -7669,6 +7691,7 @@ describe('studio room bundles', () => {
 		const one = await get('/rooms/9901/subrooms/99011/scripts')
 		expect(one.status).toBe(200)
 		expect(one.headers.get('content-type')).toContain('application/json')
+		expect(one.headers.get('cache-control')).toBe('private, no-cache')
 		expect(await one.json()).toEqual({ version: 1, scripts })
 		expect(await (await get('/rooms/9902/scripts')).json()).toEqual({ version: 1, subrooms: [] })
 		expect(await (await get('/rooms/9902/subrooms/99021/scripts')).json()).toEqual({
@@ -7697,6 +7720,23 @@ describe('studio room bundles', () => {
 		})
 		expect(saved.status).toBe(200)
 		expect(await saved.text()).not.toContain('RecFlareScripts')
+		// A save body that names a scripts document is not believed.
+		const forged = await SELF.fetch(`${ORIGIN}/rooms/9901/subrooms/99021/data`, {
+			method: 'POST',
+			headers: { ...(await bearer('1')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				SubRoomData: { Filename: 'forged-save' },
+				AutoPublish: true,
+				RecFlareScripts: key,
+				CurrentSave: { RecFlareScripts: key },
+			}),
+		})
+		expect(forged.status).toBe(200)
+		expect(
+			await env.DB.prepare(
+				"SELECT COUNT(*) AS n FROM subroom_save WHERE sub_room_id=99021 AND json_type(data,'$.RecFlareScripts') IS NOT NULL"
+			).first('n')
+		).toBe(0)
 		expect(await (await get('/rooms/9901/subrooms/99011/scripts')).json()).toEqual({
 			version: 1,
 			scripts,
@@ -7724,11 +7764,38 @@ describe('studio room bundles', () => {
 			scripts: [],
 		})
 
-		// Unpublished rooms serve scripts without auth too, like their CDN bundles.
+		// Revoking the build author's `scripting` bit stops the document at the next read.
 		await env.DB.prepare(
-			"UPDATE room SET data=json_set(json_remove(data,'$.RecFlareScriptsDisabled'),'$.Accessibility',0) WHERE room_id=9901"
+			"UPDATE room SET data=json_remove(data,'$.RecFlareScriptsDisabled') WHERE room_id=9901"
 		).run()
-		expect(await (await get('/rooms/9901/subrooms/99011/scripts')).json()).toEqual({ version: 1, scripts })
+		await env.DB.prepare('UPDATE avatar_studio_access SET flags=0 WHERE account_id=77').run()
+		expect(await (await get('/rooms/9901/scripts')).json()).toEqual({ version: 1, subrooms: [] })
+		await env.DB.prepare('UPDATE avatar_studio_access SET flags=16 WHERE account_id=77').run()
+		expect(await (await get('/rooms/9901/scripts')).json()).toEqual({
+			version: 1,
+			subrooms: [{ subRoomId: 99011, scripts }],
+		})
+		// A key naming a build that does not exist is not served.
+		await env.CDN_ASSETS.put(
+			'roomunityasset/studio-builds/124/scripts.json',
+			JSON.stringify({ version: 1, scripts })
+		)
+		await env.DB.prepare(
+			"UPDATE subroom_save SET data=json_set(data,'$.RecFlareScripts','roomunityasset/studio-builds/124/scripts.json') WHERE sub_room_id=99011"
+		).run()
+		expect(await (await get('/rooms/9901/scripts')).json()).toEqual({ version: 1, subrooms: [] })
+		await env.DB.prepare(
+			"UPDATE subroom_save SET data=json_set(data,'$.RecFlareScripts',?1) WHERE sub_room_id=99011"
+		)
+			.bind(key)
+			.run()
+
+		// An unpublished room's scripts reach only those `GET /rooms/:id` serves it to.
+		await env.DB.prepare(
+			"UPDATE room SET data=json_set(data,'$.Accessibility',0) WHERE room_id=9901"
+		).run()
+		expect((await get('/rooms/9901/subrooms/99011/scripts')).status).toBe(404)
+		expect((await get('/rooms/9901/scripts')).status).toBe(404)
 		expect(
 			await (await get('/rooms/9901/subrooms/99011/scripts', await bearer('1'))).json()
 		).toEqual({ version: 1, scripts })

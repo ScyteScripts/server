@@ -164,3 +164,80 @@ export async function objectScriptMayWriteRoom(
 ): Promise<boolean> {
 	return (await objectScriptRooms(db, [origin])).get(origin) === roomId
 }
+
+/** The R2 key shape of a cloud build's room scripts document (`studio` worker, finish). */
+export const ROOM_SCRIPTS_KEY = /^roomunityasset\/studio-builds\/[0-9]+\/scripts\.json$/
+
+/** Where a cloud build's room scripts document lives in the CDN bucket. */
+const ROOM_SCRIPTS_PREFIX = 'roomunityasset/studio-builds/'
+
+export interface ServableRoomScripts {
+	/** The subroom whose CURRENT save names the document. */
+	subRoomId: number
+	/** The document's R2 key. */
+	key: string
+}
+
+/**
+ * The room scripts documents of `roomId`'s subrooms (one subroom when `subRoomId` is given)
+ * that may be served right now: the current save names a cloud build's `scripts.json`, that
+ * build exists, and the account that started it still holds the `scripting` access bit.
+ * Checked at every serve, like {@link servableObjectScripts}, so revoking the bit switches
+ * off every room document that account built, clones and restored saves included. The
+ * room's own `RecFlareScriptsDisabled` switch is the caller's to check.
+ */
+export async function servableRoomScripts(
+	db: D1Database,
+	roomId: number,
+	subRoomId: number | null = null
+): Promise<ServableRoomScripts[]> {
+	const { results } = await db
+		.prepare(
+			`SELECT s.sub_room_id AS subRoomId, json_extract(sv.data, '$.RecFlareScripts') AS key
+			 FROM subroom s
+			 JOIN subroom_save sv
+			   ON sv.sub_room_data_save_id = s.current_save_id AND sv.sub_room_id = s.sub_room_id
+			 JOIN studio_cloud_build b
+			   ON b.cloud_build_id = substr(json_extract(sv.data, '$.RecFlareScripts'), ?4,
+			      length(json_extract(sv.data, '$.RecFlareScripts')) - ?4 - 12)
+			 JOIN avatar_studio_access a ON a.account_id = b.created_by_account_id
+			 WHERE s.room_id = ?1 AND (?2 IS NULL OR s.sub_room_id = ?2)
+			 AND json_type(sv.data, '$.RecFlareScripts') = 'text'
+			 AND json_extract(sv.data, '$.RecFlareScripts') = ?5 || b.cloud_build_id || '/scripts.json'
+			 AND (a.flags & ?3) <> 0
+			 ORDER BY s.sub_room_id`
+		)
+		.bind(
+			roomId,
+			subRoomId,
+			STUDIO_SCRIPTING_ACCESS,
+			ROOM_SCRIPTS_PREFIX.length + 1,
+			ROOM_SCRIPTS_PREFIX
+		)
+		.all<ServableRoomScripts>()
+	return results.filter((row) => ROOM_SCRIPTS_KEY.test(row.key))
+}
+
+/**
+ * Whether export `unityAssetId` has object scripts that may run right now (not switched off
+ * by staff, author keeps the `scripting` bit).
+ */
+export async function objectScriptServable(db: D1Database, unityAssetId: string): Promise<boolean> {
+	return (await servableObjectScripts(db, [unityAssetId])).length > 0
+}
+
+/**
+ * Staff kill switch for one export's object scripts. False when no such export has
+ * object scripts.
+ */
+export async function setObjectScriptDisabled(
+	db: D1Database,
+	unityAssetId: string,
+	disabled: boolean
+): Promise<boolean> {
+	const result = await db
+		.prepare('UPDATE studio_object_script SET disabled = ?2 WHERE unity_asset_id = ?1')
+		.bind(unityAssetId, disabled ? 1 : 0)
+		.run()
+	return (result.meta.changes ?? 0) > 0
+}
